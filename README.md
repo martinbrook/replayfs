@@ -1,0 +1,36 @@
+# replayfs
+
+A SourceFS-style virtual filesystem with build-step record/replay for AOSP (Soong → Ninja), in Rust. See [docs/plan.md](docs/plan.md) for the architecture and milestones M0–M7.
+
+**Current milestone: M0**, memoizing Ninja on a real filesystem (no FUSE yet).
+
+| crate | what it does |
+|---|---|
+| `rfs-store` | BLAKE3 CAS, stat-keyed hash cache, `ActionRecord` store keyed on `key0` |
+| `rfs-trace` | ptrace + seccomp tracer: reads (incl. ENOENT lookups and readdir), writes |
+| `rfs-exec` | Ninja action wrapper: lookup → replay, or run under the tracer and record |
+
+Plus a small Ninja patch (`third_party/ninja/`) adding `NINJA_ACTION_WRAPPER`.
+
+## Quick start
+
+Requires Linux x86_64, Rust ≥ 1.80, CMake, a C++ compiler.
+
+```sh
+cargo build --release
+scripts/build-ninja.sh                     # -> third_party/ninja/out/ninja
+tests/m0/exit-test.sh                      # M0 exit test on a small CMake project
+
+# Use it on any Ninja build:
+export RFS_ROOT=/path/to/src:/path/to/out  # in-tree roots
+NINJA_ACTION_WRAPPER=$PWD/target/release/rfs-exec third_party/ninja/out/ninja -C out
+tail $HOME/.cache/replayfs/log/exec.jsonl  # hit / miss / uncacheable, with reasons
+```
+
+`RFS_DISABLE=1` runs every action directly. `rfs-trace -- cmd...` prints the raw trace of any command as JSON.
+
+## Docs
+
+- [docs/plan.md](docs/plan.md): implementation plan (source of truth)
+- [docs/decisions.md](docs/decisions.md): decisions taken, and where M0 deviates from the plan
+- [docs/m0-design.md](docs/m0-design.md): how recording and lookup work, replay-divergence risks, exit-test results
