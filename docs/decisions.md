@@ -1,0 +1,84 @@
+# Decisions
+
+Decisions from [plan.md section 7](plan.md#7-decisions-to-make-before-starting), plus choices made while building M0 that the plan doesn't fully specify. Each entry says what could make a replayed output differ from a clean build.
+
+<a id="d1"></a>
+
+## D1. M0 tracer: ptrace + seccomp, eBPF later
+
+**Milestone:** M0. **Decided:** 2026-10-14 by martin.
+
+M0 uses a ptrace tracer with a seccomp-BPF filter (`crates/rfs-trace`). Only the syscalls we decode stop the tracee (`SECCOMP_RET_TRACE`); everything else runs at full speed. eBPF stays M2, cross-checked against this tracer.
+
+**Why:** it is the correctness oracle the plan asks for, it runs unprivileged, and it sees syscall results at exit, which is what negative lookups need.
+
+**Replay-divergence risks:**
+- Syscalls outside the traced set that reveal file state: `fstat` on an fd opened elsewhere, `getxattr`/`listxattr`, `inotify`. Mitigation: the eBPF cross-check in M2.
+- File I/O through `io_uring` or `open_by_handle_at`: the tracer sees the setup syscall and marks the action uncacheable.
+- i386/x32 syscalls are not decoded: they are trapped and the action is marked uncacheable.
+
+<a id="d2"></a>
+
+## D2. Action hook: patched Ninja (`NINJA_ACTION_WRAPPER`)
+
+**Milestone:** M0. **Decided:** 2026-10-14 by martin.
+
+`third_party/ninja/0001-*.patch` against Ninja v1.13.2 (built by `scripts/build-ninja.sh`). With `NINJA_ACTION_WRAPPER` set, Ninja spawns
+
+```
+$NINJA_ACTION_WRAPPER --rule R [--out P]... [--depfile D] [--console] -- /bin/sh -c '<cmd>'
+```
+
+Unset, behaviour is unchanged (all 410 upstream tests pass). Console-pool actions pass `--console`, and `rfs-exec` runs them directly, uncached.
+
+**Why:** `rfs-exec` needs the declared outputs and depfile (plan 3.4); a `/bin/sh` shim only sees the command string.
+
+**Replay-divergence risk:** none from the hook itself. Soong steps that don't go through Ninja (`soong_build`, Kati) aren't wrapped at all (plan risk 3).
+
+## Choices made while building M0
+
+These fill gaps in the plan. Three of them contradict the plan as written and are flagged.
+
+### C1. Environment is scrubbed, not checked (contradicts plan 3.5)
+
+Plan 3.5 says reading an env var outside the allowlist makes an action uncacheable. ptrace can't see `getenv()`, so `rfs-exec` runs each action with **only** the allowlisted variables (`RFS_ENV_ALLOW`, default `PATH,LANG,LC_*,TZ,TMPDIR,SOURCE_DATE_EPOCH`), and those values are part of `key0`. A recorded output can't depend on a variable the action never had.
+
+Cost: an action that needs e.g. `HOME` or `OUT_DIR` fails under `rfs-exec` until the variable is added to the allowlist. That is visible (the build breaks), not silent.
+
+### C2. Out-of-tree negative lookups are verified, not uncacheable (contradicts plan 3.5)
+
+Plan 3.5 makes any out-of-tree read outside the host allowlist uncacheable. On real machines `PATH` includes `~/.local/bin`, `~/.cargo/bin` and similar, so gcc's search for `as` probes them and every compile was uncacheable. Negative lookups (ENOENT/ENOTDIR) anywhere are now recorded and re-checked at lookup like host reads. A tool later dropped into `~/.local/bin` still causes a miss. Content reads outside the allowlist still make the action uncacheable.
+
+Negative lookups under `/tmp` are dropped: they are random temp names (gcc's `/tmp/ccXXXXXX.s`).
+
+### C3. Exit criterion wording: "touching a header" (contradicts plan section 4)
+
+Lookup compares content hashes, so `touch` without a content change makes Ninja rerun the dependents and `rfs-exec` **replays** all of them. The exit test therefore checks two things:
+- touch only: Ninja reruns N actions, all N are hits;
+- content edit: the actions that really rerun are exactly the ones `ninja -n` lists.
+
+`ninja -n` (dry run) is used as the predictor, not `ninja -t query`, which lists a node's inputs/outputs rather than what will rebuild.
+
+### C4. Declared outputs
+
+- Stat, existence and readlink observations of an action's own declared outputs (`--out`, `--depfile`) are ignored, so incremental and clean builds share records. Content reads of a declared output are kept (`ar r` on an existing archive depends on the old archive).
+- An action that exits 0 without writing every declared output is uncacheable. Replaying it would leave a clean build without that output. This covers restat-style rules that skip writing an unchanged output.
+- Plan 3.4 suggests a replay with identical content could keep the old mtime for `restat`. M0 always rewrites outputs (new mtime), like a real run.
+
+### C5. `key0` tool identity
+
+Under Ninja, argv[0] is always `/bin/sh`, so hashing it (plan 3.4) identifies nothing. `key0` still includes it, but the real tool identity comes from the `execve` reads: every executed binary, its `#!` interpreter and its ELF `PT_INTERP` loader are recorded as content reads and verified at lookup.
+
+### C6. Absolute paths in records
+
+Records store absolute paths, so they only replay in the same checkout location. Plan 7's "fixed mount path vs. root rewriting" is still open; M0 does neither.
+
+## Plan inconsistency found
+
+Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git integration at M5 and the shared cache (REAPI/Buildbarn) at M6. This repo assumes the table is right (REAPI = M6).
+
+## Still open (plan section 7)
+
+- Buildbarn from day one vs. local store until M6. M0 uses the local store.
+- Fixed mount path vs. root rewriting (see C6).
+- ART/Java in M1 scope.
