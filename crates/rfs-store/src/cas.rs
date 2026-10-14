@@ -1,0 +1,135 @@
+//! Write-once, BLAKE3-keyed blob store: `<root>/<hex[0..2]>/<hex[2..]>`.
+//!
+//! Blobs are made read-only. GC is out of scope until M7.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::Digest;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn tmp_name(dir: &Path) -> PathBuf {
+    dir.join(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+#[derive(Clone, Debug)]
+pub struct Cas {
+    root: PathBuf,
+}
+
+impl Cas {
+    pub fn new(root: PathBuf) -> Cas {
+        Cas { root }
+    }
+
+    pub fn path(&self, d: &Digest) -> PathBuf {
+        let h = d.to_hex();
+        self.root.join(&h[..2]).join(&h[2..])
+    }
+
+    pub fn contains(&self, d: &Digest) -> bool {
+        self.path(d).exists()
+    }
+
+    fn commit(&self, tmp: &Path, d: &Digest) -> io::Result<()> {
+        let dest = self.path(d);
+        if dest.exists() {
+            fs::remove_file(tmp)?;
+            return Ok(());
+        }
+        fs::set_permissions(tmp, fs::Permissions::from_mode(0o444))?;
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::rename(tmp, &dest)
+    }
+
+    pub fn put_bytes(&self, bytes: &[u8]) -> io::Result<Digest> {
+        let d = Digest::of(bytes);
+        if self.contains(&d) {
+            return Ok(d);
+        }
+        fs::create_dir_all(&self.root)?;
+        let tmp = tmp_name(&self.root);
+        fs::write(&tmp, bytes)?;
+        self.commit(&tmp, &d)?;
+        Ok(d)
+    }
+
+    /// Copy a file into the store, hashing the bytes actually copied (so the
+    /// digest always matches the blob, even if the source changes meanwhile).
+    pub fn put_file(&self, src: &Path) -> io::Result<Digest> {
+        fs::create_dir_all(&self.root)?;
+        let tmp = tmp_name(&self.root);
+        let mut out = fs::File::create(&tmp)?;
+        let mut inp = fs::File::open(src)?;
+        let mut h = blake3::Hasher::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = inp.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+        }
+        drop(out);
+        let d = Digest(*h.finalize().as_bytes());
+        self.commit(&tmp, &d)?;
+        Ok(d)
+    }
+
+    pub fn read(&self, d: &Digest) -> io::Result<Vec<u8>> {
+        fs::read(self.path(d))
+    }
+
+    /// Atomically replace `dest` with a copy of blob `d` (reflink if the
+    /// filesystem supports it). Mode is 0666/0777 minus the process umask,
+    /// which is what the original tool would have produced.
+    pub fn materialize(&self, d: &Digest, dest: &Path, exec: bool, umask: u32) -> io::Result<()> {
+        let dir = dest.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(dir)?;
+        let tmp = tmp_name(dir);
+        let src = fs::File::open(self.path(d))?;
+        let dst = fs::File::create(&tmp)?;
+        // FICLONE; fall back to a byte copy.
+        const FICLONE: libc::c_ulong = 0x40049409;
+        let cloned = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0;
+        if !cloned {
+            io::copy(&mut &src, &mut &dst)?;
+        }
+        drop(dst);
+        let mode = if exec { 0o777 } else { 0o666 } & !umask;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp, dest).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_and_materialize() {
+        let t = tempfile::tempdir().unwrap();
+        let cas = Cas::new(t.path().join("cas"));
+        let src = t.path().join("src");
+        fs::write(&src, b"blob").unwrap();
+        let d = cas.put_file(&src).unwrap();
+        assert_eq!(d, Digest::of(b"blob"));
+        assert_eq!(cas.put_bytes(b"blob").unwrap(), d);
+        let out = t.path().join("out/x");
+        cas.materialize(&d, &out, true, 0o022).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"blob");
+        assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+}

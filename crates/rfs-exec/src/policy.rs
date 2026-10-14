@@ -1,0 +1,206 @@
+//! Which traced paths become part of a record (plan section 3.5).
+
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
+
+use rfs_store::Observation;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Class {
+    /// In the source/output tree: recorded and verified.
+    Tree,
+    /// On the host allowlist (toolchain, libc, /etc): recorded, verified, and
+    /// folded into host_fingerprint.
+    Host,
+    /// Not an input/output at all (/dev/null, the action's own /proc, ...).
+    Drop,
+    /// Makes the action uncacheable, with the reason.
+    Uncacheable(String),
+}
+
+pub struct Policy {
+    /// In-tree roots, both as given and canonicalized.
+    pub roots: Vec<PathBuf>,
+    pub host_prefixes: Vec<PathBuf>,
+    pub tmp_dirs: Vec<PathBuf>,
+    /// Declared outputs (Ninja `--out`, `--depfile`), absolute.
+    pub declared_outputs: BTreeSet<PathBuf>,
+}
+
+/// Host facts that are read constantly (glibc, JVMs, `nproc`) but whose
+/// value changes between reads or doesn't affect outputs in practice.
+/// Dropped, not verified. Replay-divergence risk: a tool whose output depends
+/// on the CPU count (e.g. non-deterministic parallel output ordering) would
+/// already be non-reproducible in a clean build.
+const VOLATILE_HOST_FACTS: &[&str] = &[
+    "/proc/cpuinfo",
+    "/proc/meminfo",
+    "/proc/stat",
+    "/proc/sys/vm/overcommit_memory",
+    "/proc/sys/kernel/osrelease",
+    // coreutils/libselinux probe these on every mv/cp.
+    "/proc/filesystems",
+    "/proc/mounts",
+    "/sys/devices/system/cpu/online",
+    "/sys/devices/system/cpu/possible",
+    "/sys/devices/system/cpu/present",
+];
+
+const HARMLESS_DEVICES: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/tty",
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/urandom",
+    "/dev/random",
+];
+
+/// Collapse `..` lexically. Only used for classification; records keep the
+/// path as the action spelled it.
+pub fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(n) => out.push(n),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn proc_pid(p: &Path) -> Option<i32> {
+    let rest = p.strip_prefix("/proc").ok()?;
+    rest.components().next()?.as_os_str().to_str()?.parse().ok()
+}
+
+impl Policy {
+    fn in_tree(&self, p: &Path) -> bool {
+        self.roots.iter().any(|r| p.starts_with(r))
+    }
+
+    fn is_root_ancestor(&self, p: &Path) -> bool {
+        self.roots.iter().any(|r| r.starts_with(p))
+    }
+
+    fn special(&self, p: &Path, pids: &BTreeSet<i32>) -> Option<Class> {
+        let s = p.to_string_lossy();
+        if HARMLESS_DEVICES.contains(&s.as_ref())
+            || p.starts_with("/dev/fd")
+            || p.starts_with("/dev/pts")
+            || p == Path::new("/dev")
+            || p == Path::new("/proc")
+        {
+            return Some(Class::Drop);
+        }
+        if let Some(pid) = proc_pid(p) {
+            return Some(if pids.contains(&pid) {
+                Class::Drop
+            } else {
+                Class::Uncacheable(format!("reads another process's /proc entry: {s}"))
+            });
+        }
+        if VOLATILE_HOST_FACTS.contains(&s.as_ref()) {
+            return Some(Class::Drop);
+        }
+        None
+    }
+
+    pub fn classify_read(&self, path: &Path, obs: &Observation, pids: &BTreeSet<i32>) -> Class {
+        let p = normalize(path);
+        // Probing or stat'ing a declared output before (re)writing it is
+        // ignored, so incremental and clean builds share records. Content
+        // reads of a declared output (e.g. `ar r` on an existing archive) are
+        // kept: they make the output depend on its previous state.
+        if self.declared_outputs.contains(&p) && !matches!(obs, Observation::File { .. } | Observation::Dir { .. }) {
+            return Class::Drop;
+        }
+        if self.in_tree(&p) || self.is_root_ancestor(&p) {
+            return Class::Tree;
+        }
+        if let Some(c) = self.special(&p, pids) {
+            return c;
+        }
+        let in_tmp = self.tmp_dirs.iter().any(|t| p.starts_with(t));
+        if in_tmp && (self.tmp_dirs.contains(&p) || *obs == Observation::Absent) {
+            // The temp dir itself, or probing a fresh random temp name
+            // (gcc's /tmp/ccXXXXXX.s): not an input.
+            return Class::Drop;
+        }
+        if in_tmp {
+            return Class::Uncacheable(format!("reads temp file it did not create: {}", p.display()));
+        }
+        if p.starts_with("/proc") || p.starts_with("/sys") || p.starts_with("/dev") {
+            return Class::Uncacheable(format!("reads {}", p.display()));
+        }
+        // Negative lookups anywhere (PATH search through ~/.local/bin, ...)
+        // are verified like host reads rather than making the action
+        // uncacheable: they are cheap to re-check and carry no content. This
+        // deviates from plan 3.5, which only allows allowlisted host paths.
+        if self.host_prefixes.iter().any(|h| p.starts_with(h)) || *obs == Observation::Absent {
+            return Class::Host;
+        }
+        Class::Uncacheable(format!("out-of-tree read not on host allowlist: {}", p.display()))
+    }
+
+    pub fn classify_write(&self, path: &Path, pids: &BTreeSet<i32>) -> Class {
+        let p = normalize(path);
+        if self.in_tree(&p) {
+            return Class::Tree;
+        }
+        if let Some(c) = self.special(&p, pids) {
+            return c;
+        }
+        if self.tmp_dirs.iter().any(|t| p.starts_with(t)) {
+            return Class::Drop;
+        }
+        Class::Uncacheable(format!("out-of-tree write: {}", p.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy() -> Policy {
+        Policy {
+            roots: vec!["/src/proj".into()],
+            host_prefixes: vec!["/usr".into(), "/etc".into()],
+            tmp_dirs: vec!["/tmp".into()],
+            declared_outputs: ["/src/proj/out/a.o".into()].into(),
+        }
+    }
+
+    #[test]
+    fn classification() {
+        let p = policy();
+        let pids: BTreeSet<i32> = [42].into();
+        let file = Observation::File {
+            hash: rfs_store::Digest::of(b""),
+        };
+        let r = |s: &str, o: &Observation| p.classify_read(Path::new(s), o, &pids);
+        assert_eq!(r("/src/proj/inc/a.h", &file), Class::Tree);
+        assert_eq!(r("/src", &Observation::Absent), Class::Tree);
+        assert_eq!(r("/src/proj/out/../../../etc/passwd", &file), Class::Host);
+        assert_eq!(r("/usr/include/stdio.h", &file), Class::Host);
+        assert_eq!(r("/dev/null", &file), Class::Drop);
+        assert_eq!(r("/proc/42/maps", &file), Class::Drop);
+        assert!(matches!(r("/proc/7/maps", &file), Class::Uncacheable(_)));
+        assert!(matches!(r("/tmp/x", &file), Class::Uncacheable(_)));
+        assert_eq!(r("/tmp/ccXYZ.s", &Observation::Absent), Class::Drop);
+        assert_eq!(r("/home/u/.local/bin/as", &Observation::Absent), Class::Host);
+        assert!(matches!(r("/home/u/.gitconfig", &file), Class::Uncacheable(_)));
+        assert_eq!(r("/src/proj/out/a.o", &Observation::Absent), Class::Drop);
+        assert_eq!(r("/src/proj/out/a.o", &file), Class::Tree);
+        assert_eq!(p.classify_write(Path::new("/tmp/cc1.s"), &pids), Class::Drop);
+        assert!(matches!(
+            p.classify_write(Path::new("/home/u/x"), &pids),
+            Class::Uncacheable(_)
+        ));
+    }
+}

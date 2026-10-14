@@ -1,0 +1,497 @@
+//! `rfs-exec`: the action runner Ninja calls through `NINJA_ACTION_WRAPPER`
+//! (plan section 3.4).
+//!
+//! ```text
+//! rfs-exec [--rule R] [--out P]... [--depfile D] [--console] -- argv...
+//! ```
+//!
+//! 1. Compute `key0` from argv, cwd, the allowlisted environment and the
+//!    hash of argv[0].
+//! 2. Lookup: for each record under key0 (newest first), re-check every read.
+//! 3. Hit: materialize the writes, replay stdout/stderr, return the exit code.
+//! 4. Miss: run under the ptrace tracer, classify what it touched, and store a
+//!    record if the action is cacheable and succeeded.
+//!
+//! Environment:
+//!
+//! | variable            | default |
+//! |---------------------|---------|
+//! | `RFS_DISABLE=1`     | run the command directly, full environment |
+//! | `RFS_STORE`         | `$XDG_CACHE_HOME/replayfs` or `~/.cache/replayfs` |
+//! | `RFS_ROOT`          | `:`-separated in-tree roots; default: cwd |
+//! | `RFS_ENV_ALLOW`     | `,`-separated env vars passed to actions (see [`DEFAULT_ENV_ALLOW`]) |
+//! | `RFS_HOST_PREFIXES` | `:`-separated host allowlist (see [`DEFAULT_HOST_PREFIXES`]) |
+//! | `RFS_VERBOSE=1`     | print one line per action to stderr |
+//!
+//! Every decision is appended to `<store>/log/exec.jsonl`.
+
+mod policy;
+
+use std::collections::BTreeSet;
+use std::ffi::{CString, OsStr, OsString};
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use policy::{normalize, Class, Policy};
+use rfs_store::observe::verify;
+use rfs_store::record::SCHEMA_VERSION;
+use rfs_store::{ActionRecord, Digest, Output, Provenance, Read, Store, Write};
+use rfs_trace::{Exit, TaintKind, Trace};
+use serde_json::json;
+
+/// Environment passed to actions. Everything else is removed, which is how M0
+/// enforces plan 3.5's "env vars outside the allowlist" rule: ptrace cannot
+/// see getenv(), so the action simply never gets them.
+pub const DEFAULT_ENV_ALLOW: &str = "PATH,LANG,LC_ALL,LC_CTYPE,LC_MESSAGES,LC_COLLATE,TZ,TMPDIR,SOURCE_DATE_EPOCH";
+pub const DEFAULT_HOST_PREFIXES: &str = "/usr:/lib:/lib32:/lib64:/libx32:/bin:/sbin:/etc:/opt";
+
+#[derive(Debug, Default)]
+struct Args {
+    rule: Option<String>,
+    outs: Vec<PathBuf>,
+    depfile: Option<PathBuf>,
+    console: bool,
+    argv: Vec<OsString>,
+}
+
+fn parse_args() -> Result<Args> {
+    let mut a = Args::default();
+    let mut it = std::env::args_os().skip(1);
+    while let Some(arg) = it.next() {
+        let mut val = || {
+            it.next()
+                .with_context(|| format!("{} needs a value", arg.to_string_lossy()))
+        };
+        match arg.to_str() {
+            Some("--rule") => a.rule = Some(val()?.to_string_lossy().into_owned()),
+            Some("--out") => a.outs.push(val()?.into()),
+            Some("--depfile") => a.depfile = Some(val()?.into()),
+            Some("--console") => a.console = true,
+            Some("--") => {
+                a.argv = it.collect();
+                break;
+            }
+            _ => bail!("unexpected argument {:?}", arg),
+        }
+    }
+    if a.argv.is_empty() {
+        bail!("usage: rfs-exec [--rule R] [--out P]... [--depfile D] [--console] -- argv...");
+    }
+    Ok(a)
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn split(var: &str, default: &str, sep: char) -> Vec<String> {
+    std::env::var(var)
+        .unwrap_or_else(|_| default.to_string())
+        .split(sep)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Replace this process with `argv` (used for RFS_DISABLE, console actions and
+/// errors before anything ran).
+fn exec_plain(argv: &[OsString]) -> ! {
+    let c: Vec<CString> = argv.iter().map(|a| CString::new(a.as_bytes()).unwrap()).collect();
+    let mut p: Vec<*const libc::c_char> = c.iter().map(|s| s.as_ptr()).collect();
+    p.push(std::ptr::null());
+    unsafe { libc::execvp(p[0], p.as_ptr()) };
+    eprintln!("rfs-exec: exec {:?}: {}", argv[0], std::io::Error::last_os_error());
+    std::process::exit(127);
+}
+
+fn which(prog: &OsStr, path: &OsStr, cwd: &Path) -> Option<PathBuf> {
+    let p = Path::new(prog);
+    if p.components().count() > 1 {
+        return Some(cwd.join(p));
+    }
+    std::env::split_paths(path)
+        .map(|d| d.join(p))
+        .find(|c| fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+
+struct Ctx {
+    args: Args,
+    cwd: PathBuf,
+    env: Vec<(OsString, OsString)>,
+    store: Store,
+    policy: Policy,
+    key0: Digest,
+    verbose: bool,
+    started: Instant,
+}
+
+impl Ctx {
+    fn new(args: Args) -> Result<Ctx> {
+        let cwd = std::env::current_dir()?;
+        let allow: BTreeSet<String> = split("RFS_ENV_ALLOW", DEFAULT_ENV_ALLOW, ',').into_iter().collect();
+        let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(k, _)| k.to_str().is_some_and(|k| allow.contains(k)))
+            .collect();
+        env.sort();
+
+        let mut args = args;
+        let path_var = env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let prog = which(&args.argv[0], &path_var, &cwd).with_context(|| format!("{:?} not found", args.argv[0]))?;
+        args.argv[0] = prog.clone().into_os_string();
+
+        let mut roots = Vec::new();
+        for r in split("RFS_ROOT", &cwd.to_string_lossy(), ':') {
+            let r = normalize(&cwd.join(r));
+            if let Ok(c) = r.canonicalize() {
+                roots.push(c);
+            }
+            roots.push(r);
+        }
+        let mut tmp_dirs = vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
+        if let Some((_, t)) = env.iter().find(|(k, _)| k == "TMPDIR") {
+            tmp_dirs.push(normalize(Path::new(t)));
+        }
+        let declared_outputs = args
+            .outs
+            .iter()
+            .chain(args.depfile.iter())
+            .map(|o| normalize(&cwd.join(o)))
+            .collect();
+        let policy = Policy {
+            roots,
+            host_prefixes: split("RFS_HOST_PREFIXES", DEFAULT_HOST_PREFIXES, ':')
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            tmp_dirs,
+            declared_outputs,
+        };
+
+        let store = Store::open(&Store::default_root())?;
+        let tool = store
+            .hashes
+            .hash_file(&prog)
+            .with_context(|| format!("hashing {}", prog.display()))?;
+        let key = json!({
+            "schema": SCHEMA_VERSION,
+            "argv": args.argv.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>(),
+            "cwd": cwd,
+            "env": env.iter().map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect::<Vec<_>>(),
+            "tool": tool,
+        });
+        let key0 = Digest::of(&serde_json::to_vec(&key)?);
+        Ok(Ctx {
+            args,
+            cwd,
+            env,
+            store,
+            policy,
+            key0,
+            verbose: env_flag("RFS_VERBOSE"),
+            started: Instant::now(),
+        })
+    }
+
+    fn log(&self, result: &str, extra: serde_json::Value) {
+        let mut v = json!({
+            "ts": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0),
+            "result": result,
+            "key0": self.key0,
+            "rule": self.args.rule,
+            "outs": self.args.outs,
+            "cwd": self.cwd,
+            "ms": self.started.elapsed().as_millis() as u64,
+        });
+        if let (Some(m), serde_json::Value::Object(e)) = (v.as_object_mut(), extra) {
+            m.extend(e);
+        }
+        if self.verbose {
+            eprintln!("rfs-exec: {result} {}", v);
+        }
+        if let Err(e) = self.store.log("exec", &v) {
+            eprintln!("rfs-exec: writing log: {e:#}");
+        }
+    }
+
+    /// First record under key0 whose reads all still hold, or the first
+    /// mismatching path of the newest record (for the log).
+    fn lookup(&self) -> (Option<ActionRecord>, Option<PathBuf>) {
+        let mut first_mismatch = None;
+        for rec in self.store.records(&self.key0) {
+            let written: BTreeSet<PathBuf> = rec.writes.iter().map(|w| w.path.clone()).collect();
+            let bad = rec.reads.iter().find(|r| !verify(r, &self.store.hashes, &written));
+            let blobs_ok = rec.writes.iter().all(|w| match &w.out {
+                Output::File { blob, .. } => self.store.cas.contains(blob),
+                _ => true,
+            }) && self.store.cas.contains(&rec.stdout)
+                && self.store.cas.contains(&rec.stderr);
+            match bad {
+                None if blobs_ok => return (Some(rec), None),
+                None => first_mismatch = first_mismatch.or(Some(PathBuf::from("<missing blob>"))),
+                Some(r) => first_mismatch = first_mismatch.or(Some(r.path.clone())),
+            }
+        }
+        (None, first_mismatch)
+    }
+
+    fn replay(&self, rec: &ActionRecord) -> Result<i32> {
+        let umask = unsafe {
+            let m = libc::umask(0o022);
+            libc::umask(m);
+            m
+        } as u32;
+        let mut writes: Vec<&Write> = rec.writes.iter().collect();
+        writes.sort_by(|a, b| a.path.cmp(&b.path));
+        for w in writes {
+            let p = &w.path;
+            match &w.out {
+                Output::Deleted => match fs::symlink_metadata(p) {
+                    Ok(m) if m.is_dir() => fs::remove_dir_all(p)?,
+                    Ok(_) => fs::remove_file(p)?,
+                    Err(_) => {}
+                },
+                Output::Dir => fs::create_dir_all(p)?,
+                Output::File { blob, exec } => self
+                    .store
+                    .cas
+                    .materialize(blob, p, *exec, umask)
+                    .with_context(|| format!("replaying {}", p.display()))?,
+                Output::Symlink { target } => {
+                    if fs::symlink_metadata(p).is_ok() {
+                        fs::remove_file(p)?;
+                    }
+                    std::os::unix::fs::symlink(target, p)?;
+                }
+            }
+        }
+        std::io::stdout().write_all(&self.store.cas.read(&rec.stdout)?)?;
+        std::io::stderr().write_all(&self.store.cas.read(&rec.stderr)?)?;
+        Ok(rec.exit_code)
+    }
+
+    /// Final state of every in-tree written path.
+    fn capture_writes(&self, trace: &Trace, uncacheable: &mut Vec<String>) -> Result<Vec<Write>> {
+        let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for p in &trace.written {
+            match self.policy.classify_write(p, &trace.pids) {
+                Class::Tree => {
+                    paths.insert(p.clone());
+                }
+                Class::Uncacheable(why) => uncacheable.push(why),
+                Class::Drop | Class::Host => {}
+            }
+        }
+        // A directory renamed into place brings its whole subtree.
+        let mut stack: Vec<PathBuf> = trace
+            .renamed_to
+            .iter()
+            .filter(|p| paths.contains(*p) && p.is_dir())
+            .cloned()
+            .collect();
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d)? {
+                let p = e?.path();
+                if p.symlink_metadata()?.is_dir() {
+                    stack.push(p.clone());
+                }
+                paths.insert(p);
+            }
+        }
+        let mut writes = Vec::new();
+        for path in paths {
+            let out = match fs::symlink_metadata(&path) {
+                Err(e) if rfs_store::observe::is_absent(&e) => Output::Deleted,
+                Err(e) => return Err(e).with_context(|| format!("capturing {}", path.display())),
+                Ok(m) if m.file_type().is_symlink() => Output::Symlink {
+                    target: fs::read_link(&path)?,
+                },
+                Ok(m) if m.is_dir() => Output::Dir,
+                Ok(m) if m.is_file() => Output::File {
+                    blob: self.store.cas.put_file(&path)?,
+                    exec: m.permissions().mode() & 0o111 != 0,
+                },
+                Ok(_) => {
+                    uncacheable.push(format!("special file output: {}", path.display()));
+                    continue;
+                }
+            };
+            writes.push(Write { path, out });
+        }
+        Ok(writes)
+    }
+
+    fn run_and_record(&self, mismatch: Option<PathBuf>) -> Result<i32> {
+        let (out_r, out_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
+        let (err_r, err_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
+        let tee = |r: OwnedFd, to_stderr: bool| {
+            std::thread::spawn(move || {
+                let mut f = fs::File::from(r);
+                let mut all = Vec::new();
+                let mut buf = [0u8; 65536];
+                while let Ok(n) = f.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    all.extend_from_slice(&buf[..n]);
+                    let _ = if to_stderr {
+                        std::io::stderr().write_all(&buf[..n])
+                    } else {
+                        std::io::stdout().write_all(&buf[..n])
+                    };
+                }
+                all
+            })
+        };
+        let t_out = tee(out_r, false);
+        let t_err = tee(err_r, true);
+
+        let cmd = rfs_trace::Command {
+            argv: self.args.argv.clone(),
+            env: self.env.clone(),
+            cwd: self.cwd.clone(),
+            stdout: Some(out_w.as_raw_fd()),
+            stderr: Some(err_w.as_raw_fd()),
+        };
+        let traced = rfs_trace::trace(&cmd, &self.store.hashes);
+        drop(out_w);
+        drop(err_w);
+        let stdout = t_out.join().unwrap_or_default();
+        let stderr = t_err.join().unwrap_or_default();
+        let trace = traced?;
+
+        let code = match trace.exit {
+            Exit::Code(c) => c,
+            Exit::Signal(s) => 128 + s,
+        };
+        let mut uncacheable: Vec<String> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        for t in &trace.taints {
+            match t.kind {
+                // glibc and many runtimes call getrandom() routinely
+                // (malloc, hash seeds); outputs that depend on it are already
+                // non-reproducible in a clean build.
+                TaintKind::Randomness => notes.push(format!("{:?}: {}", t.kind, t.detail)),
+                _ => uncacheable.push(format!("{:?}: {}", t.kind, t.detail)),
+            }
+        }
+
+        let mut reads: Vec<Read> = Vec::new();
+        let mut host = Vec::new();
+        for r in &trace.reads {
+            match self.policy.classify_read(&r.path, &r.obs, &trace.pids) {
+                Class::Tree => reads.push(r.clone()),
+                Class::Host => {
+                    host.push(r.clone());
+                    reads.push(r.clone());
+                }
+                Class::Drop => {}
+                Class::Uncacheable(why) => uncacheable.push(why),
+            }
+        }
+        let writes = self.capture_writes(&trace, &mut uncacheable)?;
+        for o in &self.policy.declared_outputs {
+            if !writes
+                .iter()
+                .any(|w| &normalize(&w.path) == o && w.out != Output::Deleted)
+            {
+                // A record that doesn't produce a declared output would leave
+                // a clean build without it on replay (e.g. restat-style rules
+                // that skip writing an unchanged output).
+                uncacheable.push(format!("declared output not written: {}", o.display()));
+            }
+        }
+        uncacheable.sort();
+        uncacheable.dedup();
+        uncacheable.truncate(20);
+
+        let extra = json!({
+            "mismatch": mismatch,
+            "exit": code,
+            "reads": reads.len(),
+            "writes": writes.len(),
+            "uncacheable": uncacheable,
+            "notes": notes,
+        });
+        if code != 0 || !matches!(trace.exit, Exit::Code(_)) {
+            self.log("failed", extra);
+        } else if !uncacheable.is_empty() {
+            self.log("uncacheable", extra);
+        } else {
+            host.sort();
+            let rec = ActionRecord {
+                schema: SCHEMA_VERSION,
+                key0: self.key0,
+                reads,
+                writes,
+                exit_code: code,
+                stdout: self.store.cas.put_bytes(&stdout)?,
+                stderr: self.store.cas.put_bytes(&stderr)?,
+                host_fingerprint: Digest::of(&serde_json::to_vec(&host)?),
+                provenance: Provenance {
+                    origin: "local".into(),
+                    created_unix: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                    host: nix::unistd::gethostname()
+                        .map(|h| h.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    rule: self.args.rule.clone(),
+                },
+            };
+            self.store.put_record(&rec)?;
+            self.log("miss", extra);
+        }
+        Ok(code)
+    }
+}
+
+fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("rfs-exec: {e:#}");
+            std::process::exit(2);
+        }
+    };
+    if env_flag("RFS_DISABLE") || args.console {
+        exec_plain(&args.argv);
+    }
+    let argv = args.argv.clone();
+    let ctx = match Ctx::new(args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rfs-exec: {e:#}; running uncached");
+            exec_plain(&argv);
+        }
+    };
+    let (hit, mismatch) = ctx.lookup();
+    let code = match hit {
+        Some(rec) => match ctx.replay(&rec) {
+            Ok(code) => {
+                ctx.log("hit", json!({}));
+                code
+            }
+            Err(e) => {
+                eprintln!("rfs-exec: replay failed ({e:#}); running");
+                ctx.run_and_record(Some("<replay failed>".into())).unwrap_or_else(|e| {
+                    eprintln!("rfs-exec: {e:#}");
+                    1
+                })
+            }
+        },
+        None => ctx.run_and_record(mismatch).unwrap_or_else(|e| {
+            eprintln!("rfs-exec: {e:#}");
+            1
+        }),
+    };
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
+}

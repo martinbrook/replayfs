@@ -1,0 +1,167 @@
+From b8296f74b71e034249e38a416686d8b8fecd50f0 Mon Sep 17 00:00:00 2001
+From: replayfs <noreply@anthropic.com>
+Date: Wed, 14 Oct 2026 21:00:11 +0000
+Subject: [PATCH] Add NINJA_ACTION_WRAPPER action hook for replayfs
+
+If NINJA_ACTION_WRAPPER is set, each non-phony edge is spawned as
+  $NINJA_ACTION_WRAPPER --rule R [--out P]... [--depfile D] [--console] -- /bin/sh -c '<cmd>'
+instead of /bin/sh -c '<cmd>'. Unset, behaviour is unchanged.
+---
+ src/real_command_runner.cc | 30 +++++++++++++++++++++++++++++-
+ src/subprocess-posix.cc    | 20 ++++++++++++++------
+ src/subprocess-win32.cc    |  8 +++++---
+ src/subprocess.h           | 10 ++++++++--
+ 4 files changed, 56 insertions(+), 12 deletions(-)
+
+diff --git a/src/real_command_runner.cc b/src/real_command_runner.cc
+index 7880751..26c12b8 100644
+--- a/src/real_command_runner.cc
++++ b/src/real_command_runner.cc
+@@ -17,6 +17,8 @@
+ #include "limits.h"
+ #include "subprocess.h"
+ 
++#include <stdlib.h>
++
+ struct RealCommandRunner : public CommandRunner {
+   explicit RealCommandRunner(const BuildConfig& config,
+                              Jobserver::Client* jobserver)
+@@ -86,7 +88,33 @@ size_t RealCommandRunner::CanRunMore() const {
+ 
+ bool RealCommandRunner::StartCommand(Edge* edge) {
+   std::string command = edge->EvaluateCommand();
+-  Subprocess* subproc = subprocs_.Add(command, edge->use_console());
++
++  // replayfs action hook: with NINJA_ACTION_WRAPPER set, run
++  //   $NINJA_ACTION_WRAPPER --rule R [--out P]... [--depfile D] [--console]
++  //       -- /bin/sh -c '<command>'
++  // so the wrapper can look up, replay, or run-and-record the action.
++  std::vector<std::string> wrapper;
++  const char* wrapper_bin = getenv("NINJA_ACTION_WRAPPER");
++  if (wrapper_bin && *wrapper_bin) {
++    wrapper.push_back(wrapper_bin);
++    wrapper.push_back("--rule");
++    wrapper.push_back(edge->rule().name());
++    for (std::vector<Node*>::const_iterator o = edge->outputs_.begin();
++         o != edge->outputs_.end(); ++o) {
++      wrapper.push_back("--out");
++      wrapper.push_back((*o)->path());
++    }
++    std::string depfile = edge->GetUnescapedDepfile();
++    if (!depfile.empty()) {
++      wrapper.push_back("--depfile");
++      wrapper.push_back(depfile);
++    }
++    if (edge->use_console())
++      wrapper.push_back("--console");
++    wrapper.push_back("--");
++  }
++
++  Subprocess* subproc = subprocs_.Add(command, edge->use_console(), wrapper);
+   if (!subproc)
+     return false;
+   subproc_to_edge_.insert(std::make_pair(subproc, edge));
+diff --git a/src/subprocess-posix.cc b/src/subprocess-posix.cc
+index 0e62b3b..caf9efa 100644
+--- a/src/subprocess-posix.cc
++++ b/src/subprocess-posix.cc
+@@ -53,7 +53,8 @@ Subprocess::~Subprocess() {
+     Finish();
+ }
+ 
+-bool Subprocess::Start(SubprocessSet* set, const string& command) {
++bool Subprocess::Start(SubprocessSet* set, const string& command,
++                       const vector<string>& wrapper) {
+   int subproc_stdout_fd = -1;
+   if (use_console_) {
+     fd_ = -1;
+@@ -129,9 +130,15 @@ bool Subprocess::Start(SubprocessSet* set, const string& command) {
+   if (err != 0)
+     Fatal("posix_spawnattr_setflags: %s", strerror(err));
+ 
+-  const char* spawned_args[] = { "/bin/sh", "-c", command.c_str(), NULL };
+-  err = posix_spawn(&pid_, "/bin/sh", &action, &attr,
+-        const_cast<char**>(spawned_args), environ);
++  vector<const char*> spawned_args;
++  for (size_t i = 0; i < wrapper.size(); ++i)
++    spawned_args.push_back(wrapper[i].c_str());
++  spawned_args.push_back("/bin/sh");
++  spawned_args.push_back("-c");
++  spawned_args.push_back(command.c_str());
++  spawned_args.push_back(NULL);
++  err = posix_spawnp(&pid_, spawned_args[0], &action, &attr,
++        const_cast<char**>(spawned_args.data()), environ);
+   if (err != 0)
+     Fatal("posix_spawn: %s", strerror(err));
+ 
+@@ -308,9 +315,10 @@ SubprocessSet::~SubprocessSet() {
+     Fatal("sigprocmask: %s", strerror(errno));
+ }
+ 
+-Subprocess *SubprocessSet::Add(const string& command, bool use_console) {
++Subprocess *SubprocessSet::Add(const string& command, bool use_console,
++                               const vector<string>& wrapper) {
+   Subprocess *subprocess = new Subprocess(use_console);
+-  if (!subprocess->Start(this, command)) {
++  if (!subprocess->Start(this, command, wrapper)) {
+     delete subprocess;
+     return 0;
+   }
+diff --git a/src/subprocess-win32.cc b/src/subprocess-win32.cc
+index 4cb8472..974e455 100644
+--- a/src/subprocess-win32.cc
++++ b/src/subprocess-win32.cc
+@@ -75,7 +75,8 @@ HANDLE Subprocess::SetupPipe(HANDLE ioport) {
+   return output_write_child;
+ }
+ 
+-bool Subprocess::Start(SubprocessSet* set, const string& command) {
++bool Subprocess::Start(SubprocessSet* set, const string& command,
++                       const vector<string>& /*wrapper*/) {
+   HANDLE child_pipe = SetupPipe(set->ioport_);
+ 
+   SECURITY_ATTRIBUTES security_attributes;
+@@ -238,9 +239,10 @@ BOOL WINAPI SubprocessSet::NotifyInterrupted(DWORD dwCtrlType) {
+   return FALSE;
+ }
+ 
+-Subprocess *SubprocessSet::Add(const string& command, bool use_console) {
++Subprocess *SubprocessSet::Add(const string& command, bool use_console,
++                               const vector<string>& wrapper) {
+   Subprocess *subprocess = new Subprocess(use_console);
+-  if (!subprocess->Start(this, command)) {
++  if (!subprocess->Start(this, command, wrapper)) {
+     delete subprocess;
+     return 0;
+   }
+diff --git a/src/subprocess.h b/src/subprocess.h
+index 07181ac..55d9e82 100644
+--- a/src/subprocess.h
++++ b/src/subprocess.h
+@@ -52,7 +52,8 @@ struct Subprocess {
+ 
+  private:
+   Subprocess(bool use_console);
+-  bool Start(struct SubprocessSet* set, const std::string& command);
++  bool Start(struct SubprocessSet* set, const std::string& command,
++             const std::vector<std::string>& wrapper);
+   void OnPipeReady();
+ 
+   std::string buf_;
+@@ -102,7 +103,12 @@ struct SubprocessSet {
+   SubprocessSet();
+   ~SubprocessSet();
+ 
+-  Subprocess* Add(const std::string& command, bool use_console = false);
++  /// If |wrapper| is non-empty, the subprocess is spawned as
++  /// `wrapper... /bin/sh -c command` instead of `/bin/sh -c command`.
++  /// Only honoured on POSIX.
++  Subprocess* Add(const std::string& command, bool use_console = false,
++                  const std::vector<std::string>& wrapper =
++                      std::vector<std::string>());
+   bool DoWork();
+   Subprocess* NextFinished();
+   void Clear();
+-- 
+2.43.0
+

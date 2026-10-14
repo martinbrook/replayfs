@@ -1,0 +1,19 @@
+[package]
+name = "rfs-exec"
+description = "replayfs action runner: look up, replay, or run-and-record a Ninja action"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+libc.workspace = true
+nix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rfs-store.workspace = true
+rfs-trace.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
