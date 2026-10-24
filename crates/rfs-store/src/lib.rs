@@ -1,0 +1,21 @@
+//! replayfs local content store (milestone M0).
+//!
+//! * [`Digest`]: BLAKE3 content hash, serialized as hex.
+//! * [`cas`]: write-once, sharded blob store.
+//! * [`record`]: the `ActionRecord` schema from plan section 3.1.
+//! * [`observe`]: how a read is observed on the real filesystem. The tracer
+//!   uses it at record time and `rfs-exec` uses it again at lookup time, so
+//!   both sides compute observations with the same code.
+//! * [`hashcache`]: stat-keyed cache of file hashes.
+//! * [`Store`]: ties the above together under one directory.
+
+pub mod cas;
+pub mod digest;
+pub mod hashcache;
+pub mod observe;
+pub mod record;
+mod store;
+
+pub use digest::Digest;
+pub use record::{ActionRecord, FileKind, Observation, Output, Provenance, Read, Write, SCHEMA_VERSION};
+pub use store::Store;
