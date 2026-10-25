@@ -17,7 +17,8 @@ trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/src" "$W/out"
 echo 'public class A { public static void main(String[] a) { System.out.println("hi"); } }' > "$W/src/A.java"
 BIN=${JAVA_HOME:+$JAVA_HOME/bin/}
-export RFS_STORE=$W/store RFS_ROOT=$W PATH=${JAVA_HOME:+$JAVA_HOME/bin:}/usr/bin:/bin
+# An AOSP JDK lives in the tree (prebuilts/jdk), so it is a tree root here.
+export RFS_STORE=$W/store RFS_ROOT=$W${JAVA_HOME:+:$JAVA_HOME} PATH=${JAVA_HOME:+$JAVA_HOME/bin:}/usr/bin:/bin
 FAILS=0
 check() { # check NAME WANT: last log line's result
   local got

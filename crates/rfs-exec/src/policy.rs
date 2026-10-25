@@ -70,6 +70,14 @@ const HOST_PSEUDO_PREFIXES: &[&str] = &["/sys/devices/system/cpu"];
 /// non-reproducible across machines in a clean build.
 const RESOURCE_LIMITS: &[&str] = &["/sys/fs/cgroup", "/proc/cgroups"];
 
+/// The JVM's IPv6 probe at start-up reads the interface list (with the
+/// socket(AF_INET6) of decisions C7). Dropped, not verified: temporary IPv6
+/// addresses rotate, which would make every Java action miss.
+/// Replay-divergence risk: a tool whose output embeds host IPv6 addresses
+/// replays stale ones; such an output is not reproducible in a clean build
+/// either.
+const NET_PROBES: &[&str] = &["/proc/net/if_inet6", "/proc/self/net/if_inet6"];
+
 /// HotSpot's perf-data directory (`/tmp/hsperfdata_<user>`, always /tmp, not
 /// $TMPDIR). Every JVM lists it to clean up files of dead JVMs and maps its own
 /// `<pid>` file there for jstat. Concurrent JVMs change the listing, so it is
@@ -146,6 +154,7 @@ impl Policy {
         }
         if VOLATILE_HOST_FACTS.contains(&s.as_ref())
             || RESOURCE_LIMITS.iter().any(|r| p.starts_with(r))
+            || NET_PROBES.iter().any(|r| p == Path::new(r))
             || is_hsperfdata(p)
         {
             return Some(Class::Drop);
@@ -243,6 +252,8 @@ mod tests {
         );
         assert_eq!(r("/sys/fs/cgroup/user.slice/memory.max", &file), Class::Drop);
         assert_eq!(r("/proc/cgroups", &file), Class::Drop);
+        assert_eq!(r("/proc/net/if_inet6", &file), Class::Drop);
+        assert!(matches!(r("/proc/net/tcp", &file), Class::Uncacheable(_)));
         assert_eq!(
             r("/sys/devices/system/cpu/cpu0/microcode/version", &Observation::Absent),
             Class::Host
