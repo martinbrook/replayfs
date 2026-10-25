@@ -8,6 +8,8 @@
 #  4. connect / sendto / listen / netlink / SIOC* ioctl -> uncacheable
 #  5. declared output absent before and after the action -> cacheable, replay
 #     leaves it absent; existing and left alone (restat) -> uncacheable
+#  6. sbox-style: copy a tool's files into a temp dir, read one through
+#     `bin/../lib`, delete the dir -> recorded, and hits on rerun
 #
 #   JAVA_HOME  JDK to use (default: javac on PATH; on AOSP use prebuilts/jdk/jdk21/linux-x86)
 set -uo pipefail
@@ -56,5 +58,9 @@ rm -f "$W/out/B"; opt; check "  replay" hit
 [ -e "$W/out/opt" ] && { echo "FAIL: replay created out/opt"; FAILS=$((FAILS + 1)); }
 echo stale > "$W/out/opt"; (cd "$W" && "$RFS_EXEC" --out "$W/out/B" --out "$W/out/opt" -- /bin/sh -c 'echo b2 > out/B')
 check "declared output left as it was" uncacheable
+
+sbox() { (cd "$W" && "$RFS_EXEC" --out "$W/out/S" -- /bin/sh -c 'mkdir -p t/bin t/lib && cp src/A.java t/lib/x && cat t/bin/../lib/x > out/S && rm -r t'); }
+sbox; check "sbox-style self-written read via .." miss
+sbox; check "  rerun" hit
 
 [ "$FAILS" = 0 ] && echo PASS || { echo "FAIL ($FAILS)"; exit 1; }

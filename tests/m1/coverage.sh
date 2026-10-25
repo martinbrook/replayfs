@@ -75,16 +75,28 @@ ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR=out RFS_STORE="$RFS_STORE"
       ${RFS_HOST_PREFIXES:+RFS_HOST_PREFIXES="$RFS_HOST_PREFIXES"})
 nj() { (cd "$TOP" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
 # See aosp-exit-test.sh: outputs of no-input edges survive cleans (A7).
+# keep.tar lives outside steps/ and is restored at start, so a run killed
+# between a clean and its restore doesn't leave the tree broken.
+K=$WORK/keep
+restore_keep() { if [ -s "$K.list" ] && [ -f "$K.tar" ]; then tar -C "$TOP" -xf "$K.tar"; fi; }
 keep_noinput() {
+  restore_keep
   nj -n -t clean "${TGT[@]}" | sed -n 's/^Remove //p' > "$S/clean.list"
   (cd "$TOP" && xargs -r -a "$S/clean.list" env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" -t query) \
     | $PYLOG noinput | sort -u > "$S/keep.list"
-  [ -s "$S/keep.list" ] && tar -C "$TOP" -cf "$S/keep.tar" -T "$S/keep.list"
+  # A file a killed run deleted is still in the old tar: keep using it.
+  if [ -s "$S/keep.list" ] && (cd "$TOP" && xargs -a "$S/keep.list" ls >/dev/null 2>&1); then
+    cp "$S/keep.list" "$K.list" && tar -C "$TOP" -cf "$K.tar" -T "$K.list"
+  fi
   echo "   kept $(wc -l < "$S/keep.list") no-input outputs across cleans"
+  missing=$(cd "$TOP" && xargs -r -a "$S/keep.list" ls 2>&1 >/dev/null | wc -l)
+  [ "$missing" = 0 ] || die "$missing no-input outputs are missing and not in $K.tar (rerun without SKIP_SOONG)"
 }
 clean() {
+  trap 'restore_keep; exit 130' INT TERM
   nj -t clean "${TGT[@]}" >/dev/null
-  if [ -s "$S/keep.list" ]; then tar -C "$TOP" -xf "$S/keep.tar"; fi
+  restore_keep
+  trap - INT TERM
 }
 # Run a build, stopping it if free disk on TOP's filesystem falls below
 # MIN_FREE_GB (the store grows by about the size of the outputs).

@@ -199,6 +199,10 @@ struct Tracer<'a> {
     read_set: HashSet<Read>,
     written: Vec<PathBuf>,
     written_set: HashSet<PathBuf>,
+    /// The same paths with the parent directory resolved (symlinks and `..`),
+    /// so a read spelled differently still matches (sbox runs copied tools
+    /// that load `bin/../lib64/libc++.so`).
+    written_real: HashSet<PathBuf>,
     taints: Vec<Taint>,
     taint_set: HashSet<Taint>,
     /// getdents in progress: (tid, fd) -> (dir, names seen so far).
@@ -227,10 +231,15 @@ impl<'a> Tracer<'a> {
 
     fn was_written(&self, p: &Path) -> bool {
         self.written_set.contains(p)
+            || (p.components().any(|c| c == std::path::Component::ParentDir)
+                && real_parent(p).is_some_and(|r| self.written_real.contains(&r)))
     }
 
     fn write(&mut self, p: PathBuf) {
         if self.written_set.insert(p.clone()) {
+            if let Some(r) = real_parent(&p) {
+                self.written_real.insert(r);
+            }
             self.written.push(p);
         }
     }
@@ -652,6 +661,16 @@ impl<'a> Tracer<'a> {
     }
 }
 
+/// `p` with its parent directory resolved by the kernel (the last component
+/// itself is kept, so a written symlink stays distinct from its target).
+fn real_parent(p: &Path) -> Option<PathBuf> {
+    let name = p.file_name()?;
+    if name == ".." {
+        return None;
+    }
+    Some(std::fs::canonicalize(p.parent()?).ok()?.join(name))
+}
+
 fn is_ip(family: u16) -> bool {
     family == libc::AF_INET as u16 || family == libc::AF_INET6 as u16
 }
@@ -728,6 +747,7 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         read_set: HashSet::new(),
         written: Vec::new(),
         written_set: HashSet::new(),
+        written_real: HashSet::new(),
         taints: Vec::new(),
         taint_set: HashSet::new(),
         listings: HashMap::new(),
