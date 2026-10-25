@@ -108,7 +108,10 @@ clean() {
   nj -t clean "${TGT[@]}" >/dev/null
   if [ -s "$ALL_OUTS" ]; then
     sort -u -o "$ALL_OUTS" "$ALL_OUTS"
-    (cd "$TOP" && xargs -r -d '\n' -a "$ALL_OUTS" rm -f)
+    # Also <out>.tmp: write-if-changed rules (javac's `cmp -s x.tmp x || mv`)
+    # leave it behind when the output was unchanged. A fresh tree has none,
+    # and an existing one makes the action miss (decisions C8).
+    (cd "$TOP" && sed 's/$/.tmp/' "$ALL_OUTS" | cat "$ALL_OUTS" - | xargs -r -d '\n' rm -f)
   fi
   restore_keep
   trap - INT TERM

@@ -687,15 +687,7 @@ impl<'a> Tracer<'a> {
                         }
                 );
                 let key = self.read_real.get(i).map(PathBuf::as_path).unwrap_or(&r.path);
-                // Existence/stat of a path the action then deletes or
-                // replaces (`rm -rf x.tmp` before writing x.tmp): its prior
-                // state is gone either way. Content reads are kept.
-                let meta = matches!(
-                    r.obs,
-                    Observation::Absent | Observation::Kind { .. } | Observation::Stat { .. }
-                );
-                let rewritten = self.written_set.contains(key) || self.written_real.contains(key);
-                !(dir_state && ancestors.contains(key)) && !(meta && rewritten)
+                !(dir_state && ancestors.contains(key))
             })
             .map(|(_, r)| r.clone())
             .collect();

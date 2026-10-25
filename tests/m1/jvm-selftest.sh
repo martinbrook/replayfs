@@ -15,8 +15,6 @@
 #  8. write-if-changed output (`cmp -s new old || mv`), old copy already
 #     equal -> cacheable, and hits again with the same old content
 #  9. stat of a device node -> cacheable
-# 10. `rm -f x.tmp` then write x.tmp, leaving it behind -> hits whether or not
-#     an old x.tmp exists
 #
 #   JAVA_HOME  JDK to use (default: javac on PATH; on AOSP use prebuilts/jdk/jdk21/linux-x86)
 set -uo pipefail
@@ -82,9 +80,5 @@ echo c > "$W/out/C"; wic; check "write-if-changed, old copy equal" miss
 wic; check "  rerun" hit
 rm "$W/out/C"; wic; check "  clean (no old copy)" miss
 (cd "$W" && "$RFS_EXEC" -- /bin/sh -c 'test -e /dev/rfs-no-such-dev; test -c /dev/tty0; true'); check "stat of device nodes" miss
-
-lt() { (cd "$W" && "$RFS_EXEC" --out "$W/out/L" -- /bin/sh -c 'rm -f out/L.tmp && echo l > out/L.tmp && cp out/L.tmp out/L'); }
-rm -f "$W/out/L.tmp"; lt; check "leftover temp: none at record" miss
-rm -f "$W/out/L"; lt; check "  leftover present at replay" hit
 
 [ "$FAILS" = 0 ] && echo PASS || { echo "FAIL ($FAILS)"; exit 1; }
