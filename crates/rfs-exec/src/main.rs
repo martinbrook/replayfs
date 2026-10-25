@@ -48,7 +48,7 @@ use serde_json::json;
 /// Environment passed to actions. Everything else is removed, which is how M0
 /// enforces plan 3.5's "env vars outside the allowlist" rule: ptrace cannot
 /// see getenv(), so the action simply never gets them.
-pub const DEFAULT_ENV_ALLOW: &str = "PATH,LANG,LC_ALL,LC_CTYPE,LC_MESSAGES,LC_COLLATE,TZ,TMPDIR,SOURCE_DATE_EPOCH";
+pub const DEFAULT_ENV_ALLOW: &str = "PATH,OUT_DIR,LANG,LC_ALL,LC_CTYPE,LC_MESSAGES,LC_COLLATE,TZ,TMPDIR,SOURCE_DATE_EPOCH";
 pub const DEFAULT_HOST_PREFIXES: &str = "/usr:/lib:/lib32:/lib64:/libx32:/bin:/sbin:/etc:/opt";
 
 #[derive(Debug, Default)]

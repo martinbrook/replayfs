@@ -43,6 +43,8 @@ These fill gaps in the plan. Three of them contradict the plan as written and ar
 
 Plan 3.5 says reading an env var outside the allowlist makes an action uncacheable. ptrace can't see `getenv()`, so `rfs-exec` runs each action with **only** the allowlisted variables (`RFS_ENV_ALLOW`, default `PATH,LANG,LC_*,TZ,TMPDIR,SOURCE_DATE_EPOCH`), and those values are part of `key0`. A recorded output can't depend on a variable the action never had.
 
+`OUT_DIR` was added to the default allowlist in M1: soong_ui exports it and AOSP commands expand `$OUT_DIR` (header-abi-dumper). Its value is part of `key0`, so no replay risk.
+
 Cost: an action that needs e.g. `HOME` or `OUT_DIR` fails under `rfs-exec` until the variable is added to the allowlist. That is visible (the build breaks), not silent.
 
 ### C2. Out-of-tree negative lookups are verified, not uncacheable (contradicts plan 3.5)

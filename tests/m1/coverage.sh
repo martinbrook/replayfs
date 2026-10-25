@@ -66,9 +66,11 @@ fi
 PRODUCT=${LUNCH%%-*}
 NINJA_FILE=out/combined-$PRODUCT.ninja
 [ -f "$TOP/$NINJA_FILE" ] || die "no $NINJA_FILE"
-# Same environment as tests/m0/aosp-exit-test.sh (docs/m0-aosp.md A3).
+# Same environment as tests/m0/aosp-exit-test.sh (docs/m0-aosp.md A3), plus
+# OUT_DIR, which soong_ui exports and commands use (header-abi-dumper
+# --root-dir $OUT_DIR:out fails without it).
 ACTION_PATH=$TOP/prebuilts/build-tools/path/linux-x86:$TOP/prebuilts/build-tools/linux-x86/bin:/usr/bin:/bin
-ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC RFS_STORE="$RFS_STORE" RFS_ROOT="$RFS_ROOT"
+ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR=out RFS_STORE="$RFS_STORE" RFS_ROOT="$RFS_ROOT"
       ${RFS_ENV_ALLOW:+RFS_ENV_ALLOW="$RFS_ENV_ALLOW"}
       ${RFS_HOST_PREFIXES:+RFS_HOST_PREFIXES="$RFS_HOST_PREFIXES"})
 nj() { (cd "$TOP" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
