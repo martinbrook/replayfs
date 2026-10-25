@@ -105,7 +105,9 @@ Records store absolute paths, so they only replay in the same checkout location.
 - Reads spelled with `..` are resolved by the kernel at observation time and dropped if they land on something the action wrote (file, or `d/..` naming a written directory).
 - Existence, kind or absence of a directory the action later wrote *below* is dropped: whatever its prior state, the action ends with it a directory, and replay creates it. Listings and content reads are kept.
 
-**Replay-divergence risk:** an action whose output depends on whether one of its output's ancestor directories already existed, without a listing or content read of it. A `mkdir` without `-p` that fails would fail the action, which isn't recorded.
+- Existence, kind, stat or absence of a path the action itself later deletes or rewrites is dropped (javac's `rm -rf …/anno.srcjar.tmp` before recreating it; the `.tmp` is left behind when `cmp` finds the jar unchanged). Content reads are kept.
+
+**Replay-divergence risk:** an action that branches on whether a file it later deletes or rewrites already existed (`[ -e x ] && echo stale > out; rm -f x`), without reading it; or whose output depends on whether one of its output's ancestor directories already existed, without a listing or content read of it. A `mkdir` without `-p` that fails would fail the action, which isn't recorded.
 
 ### C9. Device existence and stat are not inputs
 
