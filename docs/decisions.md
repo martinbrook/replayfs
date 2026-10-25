@@ -105,7 +105,9 @@ Records store absolute paths, so they only replay in the same checkout location.
 - Reads spelled with `..` are resolved by the kernel at observation time and dropped if they land on something the action wrote (file, or `d/..` naming a written directory).
 - Existence, kind or absence of a directory the action later wrote *below* is dropped: whatever its prior state, the action ends with it a directory, and replay creates it. Listings and content reads are kept.
 
-**Replay-divergence risk:** an action whose output depends on whether one of its output's ancestor directories already existed, without a listing or content read of it. A `mkdir` without `-p` that fails would fail the action, which isn't recorded.
+- "x was absent", where the action's first write to x replaced it whole (O_TRUNC/O_EXCL open, rename onto it, successful unlink), is dropped. Found on AOSP 16: rustc probes and then writes an undeclared `<out>.rlib.d.raw`, which survives a clean, so every Rust action missed on replay. Appending to x (O_APPEND without O_TRUNC) keeps the observation.
+
+**Replay-divergence risk:** an action that writes x differently depending on whether x existed before (without reading it), e.g. a "first run" marker; or one whose output depends on whether one of its output's ancestor directories already existed, without a listing or content read of it. A `mkdir` without `-p` that fails would fail the action, which isn't recorded.
 
 Not relaxed: the prior existence of a file the action deletes (`rm x` fails if `x` is absent, `rm -f x` doesn't, and the tracer can't tell them apart). A leftover `x.tmp` from an earlier write-if-changed run therefore causes a miss, not a wrong replay.
 

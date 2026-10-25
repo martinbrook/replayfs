@@ -206,6 +206,10 @@ struct Tracer<'a> {
     /// For reads spelled with `..`: the path the kernel resolved, taken while
     /// it existed (scratch dirs are often gone by the time the action exits).
     read_real: HashMap<usize, PathBuf>,
+    /// Paths whose first write by the action replaced them whole (O_TRUNC
+    /// or O_EXCL open, rename onto, unlink), so their earlier absence
+    /// can't have shaped the result.
+    replaced: HashSet<PathBuf>,
     taints: Vec<Taint>,
     taint_set: HashSet<Taint>,
     /// getdents in progress: (tid, fd) -> (dir, names seen so far).
@@ -235,6 +239,13 @@ impl<'a> Tracer<'a> {
     fn was_written(&self, p: &Path) -> bool {
         self.written_set.contains(p)
             || (has_dotdot(p) && real_parent(p).is_some_and(|r| self.written_real.contains(&r)))
+    }
+
+    /// Call before `write` for a whole replacement of `p`.
+    fn replace(&mut self, p: &Path) {
+        if !self.written_set.contains(p) {
+            self.replaced.insert(p.to_path_buf());
+        }
     }
 
     fn write(&mut self, p: PathBuf) {
@@ -563,6 +574,9 @@ impl<'a> Tracer<'a> {
                 if ok {
                     self.listings.remove(&(tid, rval as i32));
                     if writes {
+                        if f & (O_TRUNC | O_EXCL) != 0 {
+                            self.replace(&path);
+                        }
                         self.write(path);
                     } else if f & (O_DIRECTORY | O_PATH) != 0 {
                         self.observe_kind(&path, follow);
@@ -618,11 +632,13 @@ impl<'a> Tracer<'a> {
             }
             Op::Remove { path } => {
                 if ok {
+                    self.replace(&path);
                     self.write(path);
                 }
             }
             Op::Rename { from, to, .. } => {
                 if ok {
+                    self.replace(&to);
                     self.write(from);
                     self.write(to.clone());
                     self.renamed_to.push(to);
@@ -687,7 +703,12 @@ impl<'a> Tracer<'a> {
                         }
                 );
                 let key = self.read_real.get(i).map(PathBuf::as_path).unwrap_or(&r.path);
-                !(dir_state && ancestors.contains(key))
+                // "x was absent", where the action then created x whole
+                // (rustc's undeclared `.d.raw`): had x existed, it would
+                // have been replaced the same way. Existence, stat and
+                // content of x stay in the record (`rm x` vs `rm -f x`).
+                let absent_then_created = r.obs == Observation::Absent && self.replaced.contains(&r.path);
+                !(dir_state && ancestors.contains(key)) && !absent_then_created
             })
             .map(|(_, r)| r.clone())
             .collect();
@@ -794,6 +815,7 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         written_set: HashSet::new(),
         written_real: HashSet::new(),
         read_real: HashMap::new(),
+        replaced: HashSet::new(),
         taints: Vec::new(),
         taint_set: HashSet::new(),
         listings: HashMap::new(),

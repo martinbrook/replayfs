@@ -15,6 +15,8 @@
 #  8. write-if-changed output (`cmp -s new old || mv`), old copy already
 #     equal -> cacheable, and hits again with the same old content
 #  9. stat of a device node -> cacheable
+# 10. undeclared file probed then created whole (rustc's .d.raw), absent at
+#     record and present at replay -> hit; appended to instead -> miss
 #
 #   JAVA_HOME  JDK to use (default: javac on PATH; on AOSP use prebuilts/jdk/jdk21/linux-x86)
 set -uo pipefail
@@ -80,5 +82,12 @@ echo c > "$W/out/C"; wic; check "write-if-changed, old copy equal" miss
 wic; check "  rerun" hit
 rm "$W/out/C"; wic; check "  clean (no old copy)" miss
 (cd "$W" && "$RFS_EXEC" -- /bin/sh -c 'test -e /dev/rfs-no-such-dev; test -c /dev/tty0; true'); check "stat of device nodes" miss
+
+draw() { (cd "$W" && "$RFS_EXEC" --out "$W/out/E" -- /bin/sh -c 'rm -f out/E.d.raw; echo e > out/E.d.raw; cp out/E.d.raw out/E'); }
+rm -f "$W/out/E.d.raw"; draw; check "undeclared file created whole" miss
+rm -f "$W/out/E"; draw; check "  present at replay" hit
+app() { (cd "$W" && "$RFS_EXEC" --out "$W/out/G" -- /bin/sh -c 'echo g >> out/G.log; cp out/G.log out/G'); }
+rm -f "$W/out/G.log"; app; check "undeclared file appended to" miss
+rm -f "$W/out/G"; app; check "  present at replay: must rerun" miss
 
 [ "$FAILS" = 0 ] && echo PASS || { echo "FAIL ($FAILS)"; exit 1; }
