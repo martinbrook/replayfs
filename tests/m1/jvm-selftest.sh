@@ -6,6 +6,8 @@
 #                                 output bit-identical
 #  3. IP socket created, never used -> cacheable
 #  4. connect / sendto / listen / netlink / SIOC* ioctl -> uncacheable
+#  5. declared output absent before and after the action -> cacheable, replay
+#     leaves it absent; existing and left alone (restat) -> uncacheable
 #
 #   JAVA_HOME  JDK to use (default: javac on PATH; on AOSP use prebuilts/jdk/jdk21/linux-x86)
 set -uo pipefail
@@ -47,5 +49,12 @@ py 'import socket, fcntl
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 try: fcntl.ioctl(s.fileno(), 0x8915, b"lo" + bytes(254))
 except OSError: pass'; check "SIOCGIFADDR ioctl" uncacheable
+
+opt() { (cd "$W" && "$RFS_EXEC" --out "$W/out/B" --out "$W/out/opt" -- /bin/sh -c 'echo b > out/B'); }
+opt; check "declared output never written" miss
+rm -f "$W/out/B"; opt; check "  replay" hit
+[ -e "$W/out/opt" ] && { echo "FAIL: replay created out/opt"; FAILS=$((FAILS + 1)); }
+echo stale > "$W/out/opt"; (cd "$W" && "$RFS_EXEC" --out "$W/out/B" --out "$W/out/opt" -- /bin/sh -c 'echo b2 > out/B')
+check "declared output left as it was" uncacheable
 
 [ "$FAILS" = 0 ] && echo PASS || { echo "FAIL ($FAILS)"; exit 1; }

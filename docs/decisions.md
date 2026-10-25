@@ -65,6 +65,7 @@ Lookup compares content hashes, so `touch` without a content change makes Ninja 
 
 - Stat, existence and readlink observations of an action's own declared outputs (`--out`, `--depfile`) are ignored, so incremental and clean builds share records. Content reads of a declared output are kept (`ar r` on an existing archive depends on the old archive).
 - An action that exits 0 without writing every declared output is uncacheable. Replaying it would leave a clean build without that output. This covers restat-style rules that skip writing an unchanged output.
+- M1 refinement: if a declared output did not exist before the action and still doesn't after (javac's `anno.srcjar` with no annotation processors, metalava's optional API files), the record says "absent" and replay removes any stale copy. A clean run leaves it absent too, so there is no replay risk against a clean build. In an incremental build with a stale copy from an older run, the real tool might leave the stale file where replay removes it. That matches a clean build, which is the oracle. The restat case (output existed and was left alone) stays uncacheable.
 - Plan 3.4 suggests a replay with identical content could keep the old mtime for `restat`. M0 always rewrites outputs (new mtime), like a real run.
 
 ### C5. `key0` tool identity
