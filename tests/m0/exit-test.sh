@@ -9,6 +9,10 @@
 #  5. include-path shadowing: add shadow/config.h, clean rebuild
 #                                    -> main.c (and the demo link) miss, all
 #                                       else replays; outputs match plain build
+#  6. glob inside an action: add plugins/gamma.txt, clean rebuild
+#                                    -> gen/plugins.h, other.c.o and other
+#                                       miss (directory listing changed), all
+#                                       else replays; outputs match plain build
 #
 # Usage: tests/m0/exit-test.sh   (builds rfs-exec and patched ninja if needed)
 set -euo pipefail
@@ -96,5 +100,16 @@ MISSES=$(since "$m" | awk '$1=="miss"{print $2}' | sort | tr '\n' ' ')
 [ "$(outputs)" = "$EXPECT" ] || fail "shadowed build differs from plain clean build"
 "$B/demo" | grep -q "hello from shadow/" || fail "demo did not pick up shadow/config.h"
 pass "negative lookup caught: only main.c.o and demo reran; demo prints: $("$B/demo")"
+
+echo "== 6. glob inside an action: add plugins/gamma.txt, clean rebuild"
+echo gamma > "$WORK/src/plugins/gamma.txt"
+EXPECT=$(plain_clean)
+configure; m=$(mark); wrapped
+since "$m"
+MISSES=$(since "$m" | awk '$1=="miss"{print $2}' | sort | tr '\n' ' ')
+[ "$MISSES" = "CMakeFiles/other.dir/src/other.c.o gen/plugins.h other " ] || fail "expected plugins.h, other.c.o and other to rerun, got: $MISSES"
+[ "$(outputs)" = "$EXPECT" ] || fail "globbed build differs from plain clean build"
+"$B/other" | grep -q "alpha beta gamma" || fail "other did not pick up plugins/gamma.txt"
+pass "new file in a globbed directory caught: only plugins.h, other.c.o and other reran"
 
 echo "PASS: M0 exit test (CMake project)"

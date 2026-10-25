@@ -59,17 +59,18 @@ Ways a replayed output could differ from a clean build, and what M0 does about e
 
 ## M0 exit test
 
-`tests/m0/exit-test.sh` runs the plan's exit criteria on `tests/m0/proj` (static lib, two executables, a generated header written via tmp + rename, and an include-path shadowing hazard). Current result:
+`tests/m0/exit-test.sh` runs the plan's exit criteria on `tests/m0/proj` (static lib, two executables, a generated header written via tmp + rename, an include-path shadowing hazard, and an action that globs a directory). Current result:
 
 ```
-== 1. clean build with rfs-exec (record)        8 actions recorded, outputs identical to plain build
-== 2. clean rebuild                              8/8 replayed, bit-identical
+== 1. clean build with rfs-exec (record)        9 actions recorded, outputs identical to plain build
+== 2. clean rebuild                              9/9 replayed, bit-identical
 == 3. touch include/config.h (content same)      ninja reran 2 actions, all replayed
 == 4. edit include/config.h                      2 predicted actions reran; result matches plain clean build
 == 5. add shadow/config.h, clean rebuild         only main.c.o and demo reran; demo prints "hello from shadow/"
+== 6. add plugins/gamma.txt, clean rebuild       only plugins.h, other.c.o and other reran
 PASS
 ```
 
-Negative control: with negative lookups dropped from records, step 5 fails (main.c.o is replayed with the stale header), so the test does catch the hazard it is meant to catch.
+Negative control: with negative lookups dropped from records, step 5 fails (main.c.o is replayed with the stale header), so the test does catch the hazard it is meant to catch. Likewise, with directory listings not verified, step 6 fails: `gen/plugins.h` replays without gamma, because the glob happens inside the action and the new file is on no command line.
 
 **AOSP module:** `tests/m0/aosp-exit-test.sh` on native libbase (AOSP 15, not 16): see [m0-aosp.md](m0-aosp.md) for results and timing overhead.
