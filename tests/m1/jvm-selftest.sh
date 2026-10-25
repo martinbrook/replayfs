@@ -10,6 +10,8 @@
 #     leaves it absent; existing and left alone (restat) -> uncacheable
 #  6. sbox-style: copy a tool's files into a temp dir, read one through
 #     `bin/../lib`, delete the dir -> recorded, and hits on rerun
+#  7. scratch dirs: stat a self-made dir through `d/..`; work under a scratch
+#     root that existed at record time but not at replay -> hit
 #
 #   JAVA_HOME  JDK to use (default: javac on PATH; on AOSP use prebuilts/jdk/jdk21/linux-x86)
 set -uo pipefail
@@ -62,5 +64,12 @@ check "declared output left as it was" uncacheable
 sbox() { (cd "$W" && "$RFS_EXEC" --out "$W/out/S" -- /bin/sh -c 'mkdir -p t/bin t/lib && cp src/A.java t/lib/x && cat t/bin/../lib/x > out/S && rm -r t'); }
 sbox; check "sbox-style self-written read via .." miss
 sbox; check "  rerun" hit
+
+dd() { (cd "$W" && "$RFS_EXEC" --out "$W/out/D" -- /bin/sh -c 'mkdir -p t/a/b && test -d t/a/b/.. && echo d > out/D && rm -r t'); }
+dd; check "self-made dir read via d/.." miss
+dd; check "  rerun" hit
+root() { (cd "$W" && "$RFS_EXEC" --out "$W/out/R" -- /bin/sh -c 'mkdir -p T/sbox/h1 && echo r > T/sbox/h1/x && cp T/sbox/h1/x out/R && rm -r T/sbox/h1'); }
+mkdir -p "$W/T/sbox"; root; check "scratch root present at record" miss
+rm -rf "$W/T"; root; check "  absent at replay" hit
 
 [ "$FAILS" = 0 ] && echo PASS || { echo "FAIL ($FAILS)"; exit 1; }

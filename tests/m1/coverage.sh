@@ -148,13 +148,20 @@ if [ "${REPLAY:-1}" = 1 ]; then
   REC=$(wc -l < "$S/outputs.list")
   $PYLOG hash "$TOP" "$S/outputs.list" > "$S/replay.sha"
   $PYLOG diff "$S/record.sha" "$S/replay.sha" > "$S/replay.diff"
-  # Every action recorded in step 1 must hit; uncacheable ones rerun again.
-  MISSED=$(python3 -I -c '
+  # Every action recorded in step 1 that runs again must hit. Some recorded
+  # actions don't run again: `ninja -t clean TARGETS` leaves their outputs
+  # (they were rebuilt in step 1 only because soong_ui had regenerated the
+  # graph). Those are counted apart.
+  read -r MISSED NOTRUN < <(python3 -I -c '
 import json, sys
-rec = {tuple(e["outs"]) for e in map(json.loads, open(sys.argv[1])) if e["result"] == "miss"}
-rep = {tuple(e["outs"]) for e in map(json.loads, open(sys.argv[2])) if e["result"] == "hit"}
-print(len(rec - rep))' "$S/record.jsonl" "$S/replay.jsonl")
-  [ "$MISSED" = 0 ] && pass "every recorded action replayed (${TIME[replay]}s)" \
+log = lambda f: list(map(json.loads, open(f)))
+rec = {tuple(e["outs"]) for e in log(sys.argv[1]) if e["result"] == "miss"}
+rep = log(sys.argv[2])
+ran = {tuple(e["outs"]) for e in rep}
+hit = {tuple(e["outs"]) for e in rep if e["result"] == "hit"}
+print(len((rec & ran) - hit), len(rec - ran))' "$S/record.jsonl" "$S/replay.jsonl")
+  echo "   $NOTRUN recorded actions did not run again (outputs survived the clean)"
+  [ "$MISSED" = 0 ] && pass "every recorded action that ran again replayed (${TIME[replay]}s)" \
     || fail "$MISSED recorded actions did not hit on replay"
   # Why: first mismatching read of each replay miss (rule, output, path).
   python3 -I -c '

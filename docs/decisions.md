@@ -97,6 +97,15 @@ Records store absolute paths, so they only replay in the same checkout location.
 
 **Replay-divergence risk:** an action that learns host state from an IP socket some other way: `getsockopt`/`getsockname` on a never-connected socket, or `recv` on a socket inherited from outside the action (Ninja passes only stdio). `tests/m1/jvm-selftest.sh` checks the cases above.
 
+### C8. Scratch directories the action creates are not inputs
+
+**Milestone:** M1. Found on the AOSP libbase replay: sbox genrules, protoc, kotlinc and aconfig actions missed on every replay, because their records held "directory exists" for scratch dirs they create and delete themselves (`out/soong/.temp/sbox`, `proto0.tmp/com/google/..`, `kotlinc/srcJars/..`).
+
+- Reads spelled with `..` are resolved by the kernel at observation time and dropped if they land on something the action wrote (file, or `d/..` naming a written directory).
+- Existence, kind or absence of a directory the action later wrote *below* is dropped: whatever its prior state, the action ends with it a directory, and replay creates it. Listings and content reads are kept.
+
+**Replay-divergence risk:** an action whose output depends on whether one of its output's ancestor directories already existed, without a listing or content read of it. A `mkdir` without `-p` that fails would fail the action, which isn't recorded.
+
 ## Plan inconsistency found
 
 Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git integration at M5 and the shared cache (REAPI/Buildbarn) at M6. This repo assumes the table is right (REAPI = M6).

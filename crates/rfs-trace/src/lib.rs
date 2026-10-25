@@ -36,7 +36,7 @@ use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{fork, ForkResult, Pid};
 use rfs_store::hashcache::HashCache;
 use rfs_store::observe::{self, listing_digest};
-use rfs_store::{Observation, Read};
+use rfs_store::{FileKind, Observation, Read};
 use serde::Serialize;
 
 use mem::{read_cstr, resolve};
@@ -203,6 +203,9 @@ struct Tracer<'a> {
     /// so a read spelled differently still matches (sbox runs copied tools
     /// that load `bin/../lib64/libc++.so`).
     written_real: HashSet<PathBuf>,
+    /// For reads spelled with `..`: the path the kernel resolved, taken while
+    /// it existed (scratch dirs are often gone by the time the action exits).
+    read_real: HashMap<usize, PathBuf>,
     taints: Vec<Taint>,
     taint_set: HashSet<Taint>,
     /// getdents in progress: (tid, fd) -> (dir, names seen so far).
@@ -231,8 +234,7 @@ impl<'a> Tracer<'a> {
 
     fn was_written(&self, p: &Path) -> bool {
         self.written_set.contains(p)
-            || (p.components().any(|c| c == std::path::Component::ParentDir)
-                && real_parent(p).is_some_and(|r| self.written_real.contains(&r)))
+            || (has_dotdot(p) && real_parent(p).is_some_and(|r| self.written_real.contains(&r)))
     }
 
     fn write(&mut self, p: PathBuf) {
@@ -250,6 +252,15 @@ impl<'a> Tracer<'a> {
         if self.was_written(path) {
             return;
         }
+        // `d/..` names a directory, not an entry of its parent: resolve it
+        // whole (proto0.tmp/com/google/.. after mkdir -p of the scratch tree).
+        let real = has_dotdot(path).then(|| std::fs::canonicalize(path).ok()).flatten();
+        if real
+            .as_ref()
+            .is_some_and(|r| self.written_set.contains(r) || self.written_real.contains(r))
+        {
+            return;
+        }
         match r {
             Ok(obs) => {
                 let rd = Read {
@@ -258,6 +269,9 @@ impl<'a> Tracer<'a> {
                     obs,
                 };
                 if self.read_set.insert(rd.clone()) {
+                    if let Some(r) = real {
+                        self.read_real.insert(self.reads.len(), r);
+                    }
                     self.reads.push(rd);
                 }
             }
@@ -650,15 +664,46 @@ impl<'a> Tracer<'a> {
             let r = observe::observe_dir(&dir, &|p| written.contains(p));
             self.observe(&dir, true, r);
         }
+        // "Directory D exists / is absent", where the action wrote below D:
+        // whatever D's prior state, the action ends with D a directory, and
+        // replay creates it. Dropping these keeps scratch roots (sbox's
+        // out/soong/.temp/sbox, `mkdir -p` of an output dir) out of the key.
+        let mut ancestors: HashSet<&Path> = HashSet::new();
+        for w in self.written_set.iter().chain(self.written_real.iter()) {
+            ancestors.extend(w.ancestors().skip(1));
+        }
+        let reads: Vec<Read> = self
+            .reads
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| {
+                let dir_state = matches!(
+                    r.obs,
+                    Observation::Absent
+                        | Observation::Kind { kind: FileKind::Dir }
+                        | Observation::Stat {
+                            kind: FileKind::Dir,
+                            ..
+                        }
+                );
+                let key = self.read_real.get(i).map(PathBuf::as_path).unwrap_or(&r.path);
+                !(dir_state && ancestors.contains(key))
+            })
+            .map(|(_, r)| r.clone())
+            .collect();
         Trace {
             exit,
-            reads: self.reads,
+            reads,
             written: self.written,
             taints: self.taints,
             renamed_to: self.renamed_to,
             pids: self.pids,
         }
     }
+}
+
+fn has_dotdot(p: &Path) -> bool {
+    p.components().any(|c| c == std::path::Component::ParentDir)
 }
 
 /// `p` with its parent directory resolved by the kernel (the last component
@@ -748,6 +793,7 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         written: Vec::new(),
         written_set: HashSet::new(),
         written_real: HashSet::new(),
+        read_real: HashMap::new(),
         taints: Vec::new(),
         taint_set: HashSet::new(),
         listings: HashMap::new(),
