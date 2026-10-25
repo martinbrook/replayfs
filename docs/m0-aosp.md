@@ -76,3 +76,5 @@ martin chose native libbase only for M0 (Java to M1). Target: `out/soong/.interm
 | 5 edit | 6 of 6 predicted ran, all 4 in-module direct dependents reran, result = plain clean build, 30.3 s |
 
 Step 5 first reported a failure from the script itself: `ninja -t deps` lists stale dependents from the earlier, wider build (art, host objects). The script now limits them to MODULE's outputs. Overhead: recording costs +14% over a plain build; a full replay takes 17% of it.
+
+Confirmation rerun with the fixed script: **PASS**, 0 failures. 578/578 replayed in 30.8 s, 584 outputs bit-identical, all 4 direct dependents reran (plain 186.1 s, record 199.1 s, edit 32.4 s).
