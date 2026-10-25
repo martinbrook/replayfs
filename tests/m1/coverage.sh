@@ -52,6 +52,17 @@ LUNCH=${LUNCH:-sdk_car_x86_64-trunk_staging-userdebug}
 [ -x "$NINJA" ] || "$ROOT/scripts/build-ninja.sh" >/dev/null || die "building patched ninja"
 (cd "$ROOT" && cargo build --release -q -p rfs-exec) || die "building rfs-exec"
 
+# `ninja -t clean T` removes T's closure by walking inputs, so it removes
+# each edge's outputs only when they are inputs of something: implicit
+# outputs (javac's anno.srcjar, write-if-changed .textproto) and validation
+# timestamps survive, and a "clean" build then skips writing them. Every
+# declared output rfs-exec has seen is kept in all-outs.list and removed too.
+ALL_OUTS=$WORK/all-outs.list
+merge_outs() { [ -f "$1" ] && python3 -I -c '
+import json, sys
+for l in open(sys.argv[1]):
+    for o in json.loads(l).get("outs") or []: print(o)' "$1" >> "$ALL_OUTS"; true; }
+merge_outs "$WORK/steps/record.jsonl"
 rm -rf "$WORK/store" "$WORK/steps"
 mkdir -p "$WORK/steps"
 export RFS_STORE=$WORK/store RFS_ROOT=$TOP
@@ -95,6 +106,10 @@ keep_noinput() {
 clean() {
   trap 'restore_keep; exit 130' INT TERM
   nj -t clean "${TGT[@]}" >/dev/null
+  if [ -s "$ALL_OUTS" ]; then
+    sort -u -o "$ALL_OUTS" "$ALL_OUTS"
+    (cd "$TOP" && xargs -r -d '\n' -a "$ALL_OUTS" rm -f)
+  fi
   restore_keep
   trap - INT TERM
 }
@@ -128,6 +143,7 @@ echo "== 1. clean build with rfs-exec (record)"
 clean; m=$(mark); t0=$(now)
 wrapped record || fail "record build failed (see $S/record.ninja.out)"
 TIME[record]=$(secs "$t0" "$(now)"); cut_log record "$m"
+merge_outs "$S/record.jsonl"
 $PYLOG coverage "$S/record.jsonl" "$TOP" > "$WORK/coverage.md"
 $PYLOG reasons "$S/record.jsonl" > "$S/uncacheable-reasons.tsv"
 head -1 "$WORK/coverage.md"

@@ -191,6 +191,14 @@ impl Policy {
         {
             return Class::Host;
         }
+        // mke2fs (apexer) stats every block device listed in /proc/mounts
+        // to see whether its target is mounted: existence and stat of
+        // devices are dropped. Replay-divergence risk: a tool whose output
+        // depends on which devices exist; content reads of devices still
+        // make the action uncacheable.
+        if p.starts_with("/dev") && !matches!(obs, Observation::File { .. } | Observation::Dir { .. }) {
+            return Class::Drop;
+        }
         if p.starts_with("/proc") || p.starts_with("/sys") || p.starts_with("/dev") {
             return Class::Uncacheable(format!("reads {}", p.display()));
         }
@@ -253,6 +261,13 @@ mod tests {
         assert_eq!(r("/sys/fs/cgroup/user.slice/memory.max", &file), Class::Drop);
         assert_eq!(r("/proc/cgroups", &file), Class::Drop);
         assert_eq!(r("/proc/net/if_inet6", &file), Class::Drop);
+        let dev_stat = Observation::Stat {
+            kind: rfs_store::FileKind::Other,
+            size: None,
+            exec: false,
+        };
+        assert_eq!(r("/dev/loop3", &dev_stat), Class::Drop);
+        assert!(matches!(r("/dev/loop3", &file), Class::Uncacheable(_)));
         assert!(matches!(r("/proc/net/tcp", &file), Class::Uncacheable(_)));
         assert_eq!(
             r("/sys/devices/system/cpu/cpu0/microcode/version", &Observation::Absent),

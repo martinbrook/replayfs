@@ -12,6 +12,9 @@
 #     `bin/../lib`, delete the dir -> recorded, and hits on rerun
 #  7. scratch dirs: stat a self-made dir through `d/..`; work under a scratch
 #     root that existed at record time but not at replay -> hit
+#  8. write-if-changed output (`cmp -s new old || mv`), old copy already
+#     equal -> cacheable, and hits again with the same old content
+#  9. stat of a device node -> cacheable
 #
 #   JAVA_HOME  JDK to use (default: javac on PATH; on AOSP use prebuilts/jdk/jdk21/linux-x86)
 set -uo pipefail
@@ -71,5 +74,11 @@ dd; check "  rerun" hit
 root() { (cd "$W" && "$RFS_EXEC" --out "$W/out/R" -- /bin/sh -c 'mkdir -p T/sbox/h1 && echo r > T/sbox/h1/x && cp T/sbox/h1/x out/R && rm -r T/sbox/h1'); }
 mkdir -p "$W/T/sbox"; root; check "scratch root present at record" miss
 rm -rf "$W/T"; root; check "  absent at replay" hit
+
+wic() { (cd "$W" && "$RFS_EXEC" --out "$W/out/C" -- /bin/sh -c 'echo c > out/C.tmp && if ! cmp -s out/C.tmp out/C; then mv out/C.tmp out/C; fi'); }
+echo c > "$W/out/C"; wic; check "write-if-changed, old copy equal" miss
+wic; check "  rerun" hit
+rm "$W/out/C"; wic; check "  clean (no old copy)" miss
+(cd "$W" && "$RFS_EXEC" -- /bin/sh -c 'test -e /dev/rfs-no-such-dev; test -c /dev/tty0; true'); check "stat of device nodes" miss
 
 [ "$FAILS" = 0 ] && echo PASS || { echo "FAIL ($FAILS)"; exit 1; }

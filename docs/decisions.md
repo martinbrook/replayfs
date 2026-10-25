@@ -75,7 +75,8 @@ Lookup compares content hashes, so `touch` without a content change makes Ninja 
 
 - Stat, existence and readlink observations of an action's own declared outputs (`--out`, `--depfile`) are ignored, so incremental and clean builds share records. Content reads of a declared output are kept (`ar r` on an existing archive depends on the old archive).
 - An action that exits 0 without writing every declared output is uncacheable. Replaying it would leave a clean build without that output. This covers restat-style rules that skip writing an unchanged output.
-- M1 refinement: if a declared output did not exist before the action and still doesn't after (javac's `anno.srcjar` with no annotation processors, metalava's optional API files), the record says "absent" and replay removes any stale copy. A clean run leaves it absent too, so there is no replay risk against a clean build. In an incremental build with a stale copy from an older run, the real tool might leave the stale file where replay removes it. That matches a clean build, which is the oracle. The restat case (output existed and was left alone) stays uncacheable.
+- M1 refinement: if a declared output did not exist before the action and still doesn't after (javac's `anno.srcjar` with no annotation processors, metalava's optional API files), the record says "absent" and replay removes any stale copy. A clean run leaves it absent too, so there is no replay risk against a clean build. In an incremental build with a stale copy from an older run, the real tool might leave the stale file where replay removes it. That matches a clean build, which is the oracle. The restat case (output existed and was left alone) stays uncacheable unless the action read it.
+- M1: a declared output that existed, was **content-read** by the action and left alone (`cmp -s new old || mv new old`, `symbols_map -write_if_changed`) is recorded as an output with that content. The content read is in the record, so a hit needs the same old content, and replay writes back exactly that. Replay-divergence risk: none against a real run, except the mtime, which replay always renews (see above).
 - Plan 3.4 suggests a replay with identical content could keep the old mtime for `restat`. M0 always rewrites outputs (new mtime), like a real run.
 
 ### C5. `key0` tool identity
@@ -105,6 +106,12 @@ Records store absolute paths, so they only replay in the same checkout location.
 - Existence, kind or absence of a directory the action later wrote *below* is dropped: whatever its prior state, the action ends with it a directory, and replay creates it. Listings and content reads are kept.
 
 **Replay-divergence risk:** an action whose output depends on whether one of its output's ancestor directories already existed, without a listing or content read of it. A `mkdir` without `-p` that fails would fail the action, which isn't recorded.
+
+### C9. Device existence and stat are not inputs
+
+**Milestone:** M1. mke2fs (via apexer) stats every block device in `/proc/mounts` (`/dev/loopN` for snaps, `/dev/fuse`) to check whether its target is mounted. Non-content observations under `/dev` are dropped; content reads and listings of `/dev` still make an action uncacheable.
+
+**Replay-divergence risk:** a tool whose output depends on which device nodes exist. None known in AOSP.
 
 ## Plan inconsistency found
 

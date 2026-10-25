@@ -424,9 +424,26 @@ impl Ctx {
                         });
                     }
                 }
-                // Existed and was left alone (restat-style rules that skip
-                // writing an unchanged output): a replay in a clean build
-                // would lack it.
+                // Existed and was left alone after the action compared it
+                // (`cmp -s new old || mv`, symbols_map -write_if_changed):
+                // the content read is in the record, so a hit needs the same
+                // old content, and the output is that content.
+                None if !pre_absent.contains(o)
+                    && fs::symlink_metadata(o).is_ok_and(|m| m.is_file())
+                    && reads
+                        .iter()
+                        .any(|r| &normalize(&r.path) == o && matches!(r.obs, rfs_store::Observation::File { .. })) =>
+                {
+                    writes.push(Write {
+                        path: o.clone(),
+                        out: Output::File {
+                            blob: self.store.cas.put_file(o)?,
+                            exec: fs::metadata(o)?.permissions().mode() & 0o111 != 0,
+                        },
+                    });
+                }
+                // Existed and was left alone without being read: a replay in
+                // a clean build would lack it.
                 _ => uncacheable.push(format!("declared output not written: {}", o.display())),
             }
         }
