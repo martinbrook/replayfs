@@ -35,6 +35,16 @@ Unset, behaviour is unchanged (all 410 upstream tests pass). Console-pool action
 
 **Replay-divergence risk:** none from the hook itself. Soong steps that don't go through Ninja (`soong_build`, Kati) aren't wrapped at all (plan risk 3).
 
+<a id="d3"></a>
+
+## D3. ART/Java in M1: in scope, scoped target first
+
+**Milestone:** M1. **Decided:** 2026-10-25 by martin.
+
+Java tools (javac, turbine, kotlinc, d8/r8, metalava) are made cacheable, not frozen. The ≥ 95% figure is measured on subsets that fit martin's PC (17 GB free disk, 15 GB RAM): the libbase closure, then Java-heavy targets such as framework-minus-apex. The full-droid run (131k actions) waits for a bigger machine. **This deviates from the plan's exit criterion**, which is over the full product.
+
+**Replay-divergence risk:** none from the decision itself; the JVM policy changes carry their own (see [m1.md](m1.md)).
+
 ## Choices made while building M0
 
 These fill gaps in the plan. Three of them contradict the plan as written and are flagged.
@@ -95,6 +105,5 @@ Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git
 
 - Buildbarn from day one vs. local store until M6. M0 uses the local store.
 - Fixed mount path vs. root rewriting (see C6).
-- ART/Java in M1 scope (pending martin, M1).
 
 Plan section 0/4 says ~200k actions; AOSP 15 `sdk_car_x86_64` droid is 131k (see [m1.md](m1.md)).
