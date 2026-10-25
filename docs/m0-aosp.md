@@ -75,6 +75,23 @@ martin chose native libbase only for M0 (Java to M1). Target: `out/soong/.interm
 | 4 touch | 6 predicted, 6 ran, all hits |
 | 5 edit | 6 of 6 predicted ran, all 4 in-module direct dependents reran, result = plain clean build, 30.3 s |
 
-Step 5 first reported a failure from the script itself: `ninja -t deps` lists stale dependents from the earlier, wider build (art, host objects). The script now limits them to MODULE's outputs. Overhead: recording costs +14% over a plain build; a full replay takes 17% of it.
+Step 5 first reported a failure from the script itself: `ninja -t deps` lists stale dependents from the earlier, wider build (art, host objects). The script now limits them to MODULE's outputs.
 
 Confirmation rerun with the fixed script: **PASS**, 0 failures. 578/578 replayed in 30.8 s, 584 outputs bit-identical, all 4 direct dependents reran (plain 186.1 s, record 199.1 s, edit 32.4 s).
+
+### Timing
+
+Wall-clock seconds for the whole Ninja invocation on martin's PC (Dell XPS 13 9370: 4 cores / 8 threads, 15 GB RAM), one run each, warm page cache.
+
+| | first native run | confirmation run |
+|---|---|---|
+| plain A / plain B | 172.4 / 175.6 | 186.1 / 195.7 |
+| record (`rfs-exec`, miss) | 197.2 | 199.1 |
+| replay (all hits) | 28.8 | 30.8 |
+| incremental after the edit (6 actions) | 30.3 | 32.4 |
+
+- **Recording overhead is 2–14%, depending on which plain build it's compared with.** The two plain builds in one run differ by up to 5%, and the two runs differ by about 10%, so these numbers can't resolve anything finer. Cost is low because seccomp only stops the tracee on file syscalls, and compiles spend most of their time computing. It is well below the M2 target (< 10% for eBPF), but that target is for a full AOSP build, where many more actions are small and syscall-heavy.
+- **A full replay takes about 16% of a plain build (≈6× faster).** It covers 578 lookups, each re-verifying every recorded read through the hash cache, plus writing 584 outputs from the CAS.
+- **There is a fixed floor of about 30 s.** The 6-action incremental build after the edit takes as long as the full replay. *Guess:* most of that is Ninja loading `out/combined-sdk_car_x86_64.ninja`, which describes the whole product, not just libbase. That cost is the same with or without replayfs. It hasn't been measured yet; `ninja -n` on an up-to-date tree would give it.
+- Not measured: per-action lookup cost, tracer overhead split by syscall, and store size for this target.
+- These are single runs on a thermally limited laptop, not benchmarks. They're M0 sanity numbers. M2 has to produce the real overhead figure.
