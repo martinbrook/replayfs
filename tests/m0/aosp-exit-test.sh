@@ -95,7 +95,8 @@ fi
 # Plain and wrapped builds get the same environment: the rfs-exec allowlist.
 # A difference between them is then replay, not env (decisions C1).
 ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC RFS_STORE="$RFS_STORE" RFS_ROOT="$RFS_ROOT"
-      ${RFS_ENV_ALLOW:+RFS_ENV_ALLOW="$RFS_ENV_ALLOW"})
+      ${RFS_ENV_ALLOW:+RFS_ENV_ALLOW="$RFS_ENV_ALLOW"}
+      ${RFS_HOST_PREFIXES:+RFS_HOST_PREFIXES="$RFS_HOST_PREFIXES"})
 nj() { (cd "$DIR" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
 # `ninja -t clean` also deletes outputs of edges with no inputs that soong_ui
 # writes itself and whose Ninja rule is a no-op (out/soong/build_number.txt):
