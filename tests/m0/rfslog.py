@@ -9,6 +9,8 @@
   rfslog.py hash DIR LIST            "sha256  path" for each path in LIST (MISSING if absent)
   rfslog.py diff A B [EXCLUDE]       paths whose hash differs between two hash files
   rfslog.py deps DIR HEADER          outputs whose `ninja -t deps` (stdin) list HEADER
+  rfslog.py noinput                  targets in `ninja -t query` (stdin) whose edge has
+                                     no inputs besides order-only ones
 """
 import collections
 import hashlib
@@ -99,6 +101,24 @@ def main(argv):
                 if os.path.realpath(os.path.join(d, line.strip())) == header:
                     print(target)
                     target = None  # print once
+    elif cmd == "noinput":
+        target, inputs, section = None, 0, None
+
+        def flush():
+            if target is not None and section is not None and inputs == 0:
+                print(target)
+
+        for line in sys.stdin:
+            if not line.startswith(" ") and line.rstrip().endswith(":"):
+                flush()
+                target, inputs, section = line.rstrip()[:-1], 0, None
+            elif line.startswith("  input: "):
+                section = "input"
+            elif line.startswith("  ") and not line.startswith("    "):
+                section = section and "other"  # outputs:, validations:
+            elif section == "input" and line.strip() and not line.strip().startswith("||"):
+                inputs += 1
+        flush()
     else:
         sys.exit(__doc__)
 

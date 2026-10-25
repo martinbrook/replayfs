@@ -40,6 +40,7 @@ TOP=~/aosp LUNCH=aosp_cf_x86_64_phone-trunk_staging-userdebug tests/m0/aosp-exit
 - **A3. Action environment and PATH.** Plain and wrapped builds both get only the rfs-exec allowlist (decisions C1), with `PATH` set to `prebuilts/build-tools/path/linux-x86`, `prebuilts/build-tools/linux-x86/bin`, `/usr/bin`, `/bin` instead of soong_ui's `out/.path` interposer (which connects to soong_ui over a socket and would make every action uncacheable). *Guess* at what soong_ui exposes; compare with `build/soong/ui/build/paths/config.go`. Replay risk: none (same env for both), but the plain build is not byte-for-byte the build `m` would do.
 - **A4. Determinism baseline.** If two plain clean builds already disagree on an output, it is excluded from plain-vs-recorded comparisons and listed in `nondeterministic.list`. It is *not* excluded from replay-vs-record (step 3): a replay must reproduce what was recorded exactly. Those outputs are R4/R5 in [m0-design.md](m0-design.md) and belong to the M7 determinism audit.
 - **A5. Step 5 asserts "ran ≤ predicted", not equality.** Soong uses `restat` (e.g. the shared-library `.toc` rule writes only when the exported symbols change), so Ninja prunes part of what `ninja -n` predicts. Equality would be wrong for any restat graph. The stronger checks are that every direct dependent (from `ninja -t deps`) reruns, and that the result equals a plain clean build. Step 4 does keep equality, because a replay always rewrites outputs (decisions C4).
+- **A7. No-input outputs survive cleans.** `ninja -t clean` also deletes files soong_ui writes itself behind a no-op Ninja rule (`out/soong/build_number.txt`), and nothing recreates them, so every build after a clean failed. The script backs up the cleaned outputs whose edge has no inputs (besides order-only) and restores them after each clean. Replay risk: none, a normal build doesn't rebuild them either.
 - **A6. restat rules are uncacheable on incremental builds.** An action that exits 0 without writing a declared output is uncacheable (decisions C4). Step 5 allows that reason and no other. This costs cache coverage in M1, not correctness; flagging it now because AOSP has many such rules.
 
 ## AOSP-specific replay-divergence risks
@@ -53,3 +54,11 @@ On top of R1–R12 in [m0-design.md](m0-design.md):
 | A-R3 | `ninja -t clean $MODULE` leaves stale non-declared files behind (e.g. sbox temp dirs) that a later action reads | Reads are recorded by content, so a stale file only replays a record made against the same stale file (R8). The plain-vs-replay comparison would catch an output difference |
 | A-R4 | Prebuilt clang reads host files outside `/usr`, `/lib`, `/etc` (e.g. `$HOME/.config`) | Uncacheable with the reason in `uncacheable-reasons.tsv` |
 | A-R5 | Records hold absolute paths (decisions C6), so they replay only in the same checkout | Fine for this test; open decision for M1+ |
+
+## First run: AOSP 15, `sdk_car_x86_64`, 2026-10-25
+
+martin's tree is AOSP 15 (`android-15.0.0_r1`), not 16 as the plan targets. `libbase` expands to 5355 actions, including host Java tools (javac, turbine, d8, kotlinc, metalava).
+
+- Every build failed on one aapt2 `symbol_inject` action until A7 was fixed.
+- Two plain builds were bit-identical; recorded outputs matched plain.
+- 5026/5355 actions were uncacheable. Fixed in `policy.rs`: `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size` (glibc malloc, almost every process) is now a verified host read, and lookups under `/dev/null/` (rustc) are dropped. Not fixed, all from the JVM: `/sys/fs/cgroup`, `/sys/devices`, `/proc/cgroups`, `/tmp/hsperfdata_<user>`, and `socket(AF_INET/AF_INET6)`. Whether Java is in scope is plan section 7's open "ART/Java in M1" decision.

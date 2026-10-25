@@ -97,7 +97,21 @@ fi
 ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC RFS_STORE="$RFS_STORE" RFS_ROOT="$RFS_ROOT"
       ${RFS_ENV_ALLOW:+RFS_ENV_ALLOW="$RFS_ENV_ALLOW"})
 nj() { (cd "$DIR" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
-clean() { nj -t clean "$MODULE" >/dev/null; }
+# `ninja -t clean` also deletes outputs of edges with no inputs that soong_ui
+# writes itself and whose Ninja rule is a no-op (out/soong/build_number.txt):
+# nothing would recreate them. Back those up once and put them back after
+# every clean. Replay risk: none, a real build doesn't rebuild them either.
+keep_noinput() {
+  nj -n -t clean "$MODULE" | sed -n 's/^Remove //p' > "$S/clean.list"
+  (cd "$DIR" && xargs -r -a "$S/clean.list" env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" -t query) \
+    | $PYLOG noinput | sort -u > "$S/keep.list"
+  [ -s "$S/keep.list" ] && tar -C "$DIR" -cf "$S/keep.tar" -T "$S/keep.list"
+  echo "   kept $(wc -l < "$S/keep.list") no-input outputs across cleans ($S/keep.list)"
+}
+clean() {
+  nj -t clean "$MODULE" >/dev/null
+  if [ -s "$S/keep.list" ]; then tar -C "$DIR" -xf "$S/keep.tar"; fi
+}
 plain() { nj "$MODULE" > "$S/$1.ninja.out" 2>&1; }
 wrapped() { (cd "$DIR" && env -i "${ENVV[@]}" NINJA_ACTION_WRAPPER="$RFS_EXEC" "$NINJA" -f "$NINJA_FILE" "$MODULE") > "$S/$1.ninja.out" 2>&1; }
 mark() { [ -f "$LOG" ] && wc -l < "$LOG" || echo 0; }
@@ -108,6 +122,7 @@ declare -A TIME
 echo "== preflight: can this ninja load the AOSP graph?"
 nj -n "$MODULE" > "$S/dry.out" 2>&1 || { tail -5 "$S/dry.out"; die "patched ninja can't load $NINJA_FILE: port third_party/ninja/*.patch to the ninja fork in external/ninja (see docs/m0-aosp.md)"; }
 pass "$(grep -c '^\[' "$S/dry.out") actions in the $MODULE closure (before clean)"
+keep_noinput
 
 echo "== 1. clean build with rfs-exec (record)"
 clean; m=$(mark); t0=$(now)
