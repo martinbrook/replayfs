@@ -91,7 +91,8 @@ Wall-clock seconds for the whole Ninja invocation on martin's PC (Dell XPS 13 93
 | incremental after the edit (6 actions) | 30.3 | 32.4 |
 
 - **Recording overhead is 2–14%, depending on which plain build it's compared with.** The two plain builds in one run differ by up to 5%, and the two runs differ by about 10%, so these numbers can't resolve anything finer. Cost is low because seccomp only stops the tracee on file syscalls, and compiles spend most of their time computing. It is well below the M2 target (< 10% for eBPF), but that target is for a full AOSP build, where many more actions are small and syscall-heavy.
-- **A full replay takes about 16% of a plain build (≈6× faster).** It covers 578 lookups, each re-verifying every recorded read through the hash cache, plus writing 584 outputs from the CAS.
-- **There is a fixed floor of about 30 s.** The 6-action incremental build after the edit takes as long as the full replay. *Guess:* most of that is Ninja loading `out/combined-sdk_car_x86_64.ninja`, which describes the whole product, not just libbase. That cost is the same with or without replayfs. It hasn't been measured yet; `ninja -n` on an up-to-date tree would give it.
-- Not measured: per-action lookup cost, tracer overhead split by syscall, and store size for this target.
+- **Ninja graph load dominates the fast paths.** `ninja -n` alone, which runs nothing, takes about 33 s and 8.5 GB RSS to load `out/combined-sdk_car_x86_64.ninja`, the graph for the whole product. The replay and the 6-action edit are therefore almost all Ninja start-up. Plain Ninja pays the same cost. The 578 replayed actions add up to 23.6 s of action time (median 44 ms), which is a few seconds of wall time on 8 threads. Net of graph load, a clean replay takes a few seconds against ~155 s of building.
+- **The header edit** reran 6 actions (4 compiles, link, strip) in 14.2 s of action time.
+- Record build: 1416 s of summed action time (median 2.7 s, max 38 s).
+- Not measured: tracer overhead split by syscall, and store size for this target.
 - These are single runs on a thermally limited laptop, not benchmarks. They're M0 sanity numbers. M2 has to produce the real overhead figure.
