@@ -20,6 +20,7 @@ Requires Linux x86_64, Rust ≥ 1.80, CMake, a C++ compiler.
 cargo build --release
 scripts/build-ninja.sh                     # -> third_party/ninja/out/ninja
 tests/m0/exit-test.sh                      # M0 exit test on a small CMake project
+TOP=~/aosp tests/m0/aosp-exit-test.sh      # same, on an AOSP module (docs/m0-aosp.md)
 
 # Use it on any Ninja build:
 export RFS_ROOT=/path/to/src:/path/to/out  # in-tree roots
@@ -34,3 +35,4 @@ tail $HOME/.cache/replayfs/log/exec.jsonl  # hit / miss / uncacheable, with reas
 - [docs/plan.md](docs/plan.md): implementation plan (source of truth)
 - [docs/decisions.md](docs/decisions.md): decisions taken, and where M0 deviates from the plan
 - [docs/m0-design.md](docs/m0-design.md): how recording and lookup work, replay-divergence risks, exit-test results
+- [docs/m0-aosp.md](docs/m0-aosp.md): running the exit test on an AOSP module, and where that deviates from the plan
