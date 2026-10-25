@@ -412,7 +412,7 @@ impl Ctx {
         }
         uncacheable.sort();
         uncacheable.dedup();
-        uncacheable.truncate(20);
+        uncacheable.truncate(50);
 
         let extra = json!({
             "mismatch": mismatch,

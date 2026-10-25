@@ -1,0 +1,50 @@
+#!/bin/bash
+# M1: JVM actions are cacheable under rfs-exec, and real network use is not.
+#
+#  1. javac, record            -> miss (recorded), no uncacheable reasons
+#  2. javac again while other JVMs churn /tmp/hsperfdata_<user> -> hit,
+#                                 output bit-identical
+#  3. IP socket created, never used -> cacheable
+#  4. connect / sendto / listen / netlink / SIOC* ioctl -> uncacheable
+#
+#   JAVA_HOME  JDK to use (default: javac on PATH; on AOSP use prebuilts/jdk/jdk21/linux-x86)
+set -uo pipefail
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+RFS_EXEC=$ROOT/target/release/rfs-exec
+(cd "$ROOT" && cargo build --release -q -p rfs-exec) || exit 2
+W=$(mktemp -d "${TMPDIR:-/tmp}/rfs-jvm.XXXXXX")
+trap 'rm -rf "$W"' EXIT
+mkdir -p "$W/src" "$W/out"
+echo 'public class A { public static void main(String[] a) { System.out.println("hi"); } }' > "$W/src/A.java"
+BIN=${JAVA_HOME:+$JAVA_HOME/bin/}
+export RFS_STORE=$W/store RFS_ROOT=$W PATH=${JAVA_HOME:+$JAVA_HOME/bin:}/usr/bin:/bin
+FAILS=0
+check() { # check NAME WANT: last log line's result
+  local got
+  got=$(tail -1 "$RFS_STORE/log/exec.jsonl" | python3 -I -c 'import json,sys; e=json.load(sys.stdin); print(e["result"], *e.get("uncacheable") or [])')
+  if [ "${got%% *}" = "$2" ]; then echo "ok:   $1: $got"; else echo "FAIL: $1: want $2, got $got"; FAILS=$((FAILS + 1)); fi
+}
+run() { (cd "$W" && "$RFS_EXEC" --out "$W/out/A.class" -- /bin/sh -c "$1") > /dev/null; }
+py() { (cd "$W" && "$RFS_EXEC" -- /bin/sh -c "python3 -I -c '$1'") > /dev/null 2>&1; }
+
+run "${BIN}javac -d out src/A.java"; check "javac record" miss
+h1=$(sha256sum < "$W/out/A.class"); rm "$W/out/A.class"
+for _ in 1 2 3; do "${BIN}java" -XX:+UsePerfData -cp "$W/src" -version > /dev/null 2>&1 & done
+run "${BIN}javac -d out src/A.java"; check "javac replay with concurrent JVMs" hit
+wait
+[ "$h1" = "$(sha256sum < "$W/out/A.class")" ] && echo "ok:   replayed A.class bit-identical" || { echo "FAIL: A.class differs"; FAILS=$((FAILS + 1)); }
+
+py 'import socket; socket.socket(socket.AF_INET).close()'; check "unused IP socket" miss
+py 'import socket
+s = socket.socket()
+try: s.connect(("127.0.0.1", 9))
+except OSError: pass'; check "connect" uncacheable
+py 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("127.0.0.1", 9))'; check "sendto" uncacheable
+py 'import socket; socket.socket().listen()'; check "listen" uncacheable
+py 'import socket; socket.if_nameindex()'; check "netlink" uncacheable
+py 'import socket, fcntl
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try: fcntl.ioctl(s.fileno(), 0x8915, b"lo" + bytes(254))
+except OSError: pass'; check "SIOCGIFADDR ioctl" uncacheable
+
+[ "$FAILS" = 0 ] && echo PASS || { echo "FAIL ($FAILS)"; exit 1; }

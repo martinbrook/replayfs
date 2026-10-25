@@ -49,7 +49,39 @@ const VOLATILE_HOST_FACTS: &[&str] = &[
 /// Pseudo-files outside the host allowlist prefixes that are constant per host
 /// and read by nearly every process (glibc malloc reads the THP size).
 /// Recorded and verified like host reads, so a host where they differ misses.
-const HOST_PSEUDO_FILES: &[&str] = &["/sys/kernel/mm/transparent_hugepage/hpage_pmd_size"];
+const HOST_PSEUDO_FILES: &[&str] = &[
+    "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size",
+    // The JVM sizes its heap pages from these.
+    "/sys/kernel/mm/transparent_hugepage/enabled",
+    "/sys/kernel/mm/transparent_hugepage/shmem_enabled",
+    "/sys/kernel/mm/hugepages",
+];
+
+/// Prefixes of the same kind: CPU topology, cache sizes and microcode
+/// version (the JVM reads `cpu0/microcode/version`). Volatile entries under
+/// here (cpufreq) would make lookups miss, not replay wrongly.
+const HOST_PSEUDO_PREFIXES: &[&str] = &["/sys/devices/system/cpu"];
+
+/// Container resource limits (cgroup v1 and v2). The JVM, Go and others read
+/// them to size heaps and thread pools, and some (`memory.usage_in_bytes`)
+/// change on every read, so they are dropped, not verified.
+/// Replay-divergence risk: an action whose *output* depends on the memory or
+/// CPU limit. No AOSP tool is known to do that; one that does is already
+/// non-reproducible across machines in a clean build.
+const RESOURCE_LIMITS: &[&str] = &["/sys/fs/cgroup", "/proc/cgroups"];
+
+/// HotSpot's perf-data directory (`/tmp/hsperfdata_<user>`, always /tmp, not
+/// $TMPDIR). Every JVM lists it to clean up files of dead JVMs and maps its own
+/// `<pid>` file there for jstat. Concurrent JVMs change the listing, so it is
+/// dropped. Replay-divergence risk: none known; the files hold monitoring
+/// counters that nothing in a build reads.
+fn is_hsperfdata(p: &Path) -> bool {
+    p.strip_prefix("/tmp")
+        .ok()
+        .and_then(|r| r.components().next())
+        .and_then(|c| c.as_os_str().to_str())
+        .is_some_and(|n| n.starts_with("hsperfdata_"))
+}
 
 const HARMLESS_DEVICES: &[&str] = &[
     "/dev/null",
@@ -112,7 +144,10 @@ impl Policy {
                 Class::Uncacheable(format!("reads another process's /proc entry: {s}"))
             });
         }
-        if VOLATILE_HOST_FACTS.contains(&s.as_ref()) {
+        if VOLATILE_HOST_FACTS.contains(&s.as_ref())
+            || RESOURCE_LIMITS.iter().any(|r| p.starts_with(r))
+            || is_hsperfdata(p)
+        {
             return Some(Class::Drop);
         }
         None
@@ -142,7 +177,9 @@ impl Policy {
         if in_tmp {
             return Class::Uncacheable(format!("reads temp file it did not create: {}", p.display()));
         }
-        if HOST_PSEUDO_FILES.contains(&p.to_string_lossy().as_ref()) {
+        if HOST_PSEUDO_FILES.contains(&p.to_string_lossy().as_ref())
+            || HOST_PSEUDO_PREFIXES.iter().any(|h| p.starts_with(h))
+        {
             return Class::Host;
         }
         if p.starts_with("/proc") || p.starts_with("/sys") || p.starts_with("/dev") {
@@ -204,7 +241,16 @@ mod tests {
             r("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", &file),
             Class::Host
         );
-        assert!(matches!(r("/sys/fs/cgroup/memory.max", &file), Class::Uncacheable(_)));
+        assert_eq!(r("/sys/fs/cgroup/user.slice/memory.max", &file), Class::Drop);
+        assert_eq!(r("/proc/cgroups", &file), Class::Drop);
+        assert_eq!(
+            r("/sys/devices/system/cpu/cpu0/microcode/version", &Observation::Absent),
+            Class::Host
+        );
+        assert!(matches!(r("/sys/devices/pci0000:00/x", &file), Class::Uncacheable(_)));
+        assert_eq!(r("/tmp/hsperfdata_u", &file), Class::Drop);
+        assert_eq!(r("/tmp/hsperfdata_u/123", &Observation::Absent), Class::Drop);
+        assert_eq!(p.classify_write(Path::new("/tmp/hsperfdata_u/123"), &pids), Class::Drop);
         assert_eq!(r("/proc/42/maps", &file), Class::Drop);
         assert!(matches!(r("/proc/7/maps", &file), Class::Uncacheable(_)));
         assert!(matches!(r("/tmp/x", &file), Class::Uncacheable(_)));

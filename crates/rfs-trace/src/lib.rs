@@ -61,7 +61,9 @@ pub enum Exit {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaintKind {
-    /// AF_INET/AF_INET6/AF_NETLINK/AF_PACKET socket.
+    /// Network use: an AF_NETLINK/AF_PACKET socket, an IP connect, bind,
+    /// listen or addressed send, or a socket ioctl (SIOC*). Creating an IP
+    /// socket alone is not network use (the JVM probes IPv6 support at start).
     Network,
     /// Successful connect() on an AF_UNIX socket.
     UnixConnect,
@@ -412,14 +414,68 @@ impl<'a> Tracer<'a> {
             }),
             SYS_socket => {
                 let dom = a[0] as i32;
-                if [AF_INET, AF_INET6, AF_NETLINK, AF_PACKET].contains(&dom) {
+                if [AF_NETLINK, AF_PACKET].contains(&dom) {
                     self.taint(TaintKind::Network, format!("socket domain {dom}"));
                 }
                 Some(Op::Done)
             }
-            SYS_connect => Some(Op::Connect {
-                family: mem::read_u16(tid, a[1]).unwrap_or(0),
-            }),
+            SYS_connect => {
+                let family = mem::read_u16(tid, a[1]).unwrap_or(0);
+                // Tainted at entry: a refused connection is information too.
+                if is_ip(family) {
+                    self.taint(TaintKind::Network, format!("connect family {family}"));
+                }
+                Some(Op::Connect { family })
+            }
+            SYS_bind => {
+                let family = mem::read_u16(tid, a[1]).unwrap_or(0);
+                if is_ip(family) {
+                    self.taint(TaintKind::Network, format!("bind family {family}"));
+                }
+                Some(Op::Done)
+            }
+            // listen() on an unbound IP socket binds it implicitly. We don't
+            // track socket families per fd, so any listen() counts.
+            SYS_listen => {
+                self.taint(TaintKind::Network, "listen");
+                Some(Op::Done)
+            }
+            SYS_sendto => {
+                let family = if a[4] != 0 {
+                    mem::read_u16(tid, a[4]).unwrap_or(0)
+                } else {
+                    0
+                };
+                if is_ip(family) {
+                    self.taint(TaintKind::Network, format!("sendto family {family}"));
+                }
+                Some(Op::Done)
+            }
+            SYS_sendmsg | SYS_sendmmsg => {
+                // msghdr.msg_name is the first field; mmsghdr is 64 bytes.
+                let n = if nr == SYS_sendmsg {
+                    1
+                } else {
+                    (a[2] as usize).min(1024)
+                };
+                let addressed_ip = (0..n).any(|i| {
+                    mem::read_u64(tid, a[1] + 64 * i as u64)
+                        .filter(|&name| name != 0)
+                        .and_then(|name| mem::read_u16(tid, name))
+                        .is_some_and(is_ip)
+                });
+                if addressed_ip {
+                    self.taint(TaintKind::Network, format!("syscall {nr} to an IP address"));
+                }
+                Some(Op::Done)
+            }
+            // SIOCGIFCONF and friends reveal host interfaces without connecting.
+            SYS_ioctl => {
+                if (0x8900..=0x89ff).contains(&a[1]) {
+                    self.taint(TaintKind::Network, format!("socket ioctl {:#x}", a[1]));
+                }
+                Some(Op::Done)
+            }
             SYS_getrandom => {
                 self.taint(TaintKind::Randomness, "getrandom");
                 Some(Op::Done)
@@ -594,6 +650,10 @@ impl<'a> Tracer<'a> {
             pids: self.pids,
         }
     }
+}
+
+fn is_ip(family: u16) -> bool {
+    family == libc::AF_INET as u16 || family == libc::AF_INET6 as u16
 }
 
 fn cstring(s: &std::ffi::OsStr) -> Result<CString> {

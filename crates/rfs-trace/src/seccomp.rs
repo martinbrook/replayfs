@@ -73,6 +73,12 @@ pub const TRACED: &[c_long] = &[
     // things that make an action uncacheable or need a note
     libc::SYS_socket,
     libc::SYS_connect,
+    libc::SYS_bind,
+    libc::SYS_listen,
+    libc::SYS_sendto,
+    libc::SYS_sendmsg,
+    libc::SYS_sendmmsg,
+    libc::SYS_ioctl,
     libc::SYS_getrandom,
     libc::SYS_io_uring_setup,
     libc::SYS_unshare,

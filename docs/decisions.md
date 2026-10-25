@@ -73,6 +73,17 @@ Under Ninja, argv[0] is always `/bin/sh`, so hashing it (plan 3.4) identifies no
 
 Records store absolute paths, so they only replay in the same checkout location. Plan 7's "fixed mount path vs. root rewriting" is still open; M0 does neither.
 
+### C7. Network: uncacheable on use, not on socket creation (contradicts plan 3.5)
+
+**Milestone:** M1. Plan 3.5 lists "network sockets" as an uncacheable trigger. Every JVM creates an `AF_INET6` socket at start-up to probe IPv6 support and never uses it, so that rule made every Java action uncacheable. The tracer now taints only network *use*:
+
+- `connect`, `bind`, or `sendto`/`sendmsg`/`sendmmsg` to an `AF_INET`/`AF_INET6` address;
+- any `listen()` (an unbound IP socket binds implicitly; families aren't tracked per fd, so AF_UNIX `listen` counts too);
+- socket ioctls in the `SIOC*` range (`0x89xx`), which reveal host interfaces without connecting;
+- creating an `AF_NETLINK` or `AF_PACKET` socket (unchanged).
+
+**Replay-divergence risk:** an action that learns host state from an IP socket some other way: `getsockopt`/`getsockname` on a never-connected socket, or `recv` on a socket inherited from outside the action (Ninja passes only stdio). `tests/m1/jvm-selftest.sh` checks the cases above.
+
 ## Plan inconsistency found
 
 Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git integration at M5 and the shared cache (REAPI/Buildbarn) at M6. This repo assumes the table is right (REAPI = M6).
@@ -81,4 +92,6 @@ Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git
 
 - Buildbarn from day one vs. local store until M6. M0 uses the local store.
 - Fixed mount path vs. root rewriting (see C6).
-- ART/Java in M1 scope.
+- ART/Java in M1 scope (pending martin, M1).
+
+Plan section 0/4 says ~200k actions; AOSP 15 `sdk_car_x86_64` droid is 131k (see [m1.md](m1.md)).
