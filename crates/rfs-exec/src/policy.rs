@@ -46,6 +46,11 @@ const VOLATILE_HOST_FACTS: &[&str] = &[
     "/sys/devices/system/cpu/present",
 ];
 
+/// Pseudo-files outside the host allowlist prefixes that are constant per host
+/// and read by nearly every process (glibc malloc reads the THP size).
+/// Recorded and verified like host reads, so a host where they differ misses.
+const HOST_PSEUDO_FILES: &[&str] = &["/sys/kernel/mm/transparent_hugepage/hpage_pmd_size"];
+
 const HARMLESS_DEVICES: &[&str] = &[
     "/dev/null",
     "/dev/zero",
@@ -95,6 +100,8 @@ impl Policy {
             || p.starts_with("/dev/pts")
             || p == Path::new("/dev")
             || p == Path::new("/proc")
+            // Lookups below /dev/null always fail with ENOTDIR (rustc probes them).
+            || p.starts_with("/dev/null")
         {
             return Some(Class::Drop);
         }
@@ -134,6 +141,9 @@ impl Policy {
         }
         if in_tmp {
             return Class::Uncacheable(format!("reads temp file it did not create: {}", p.display()));
+        }
+        if HOST_PSEUDO_FILES.contains(&p.to_string_lossy().as_ref()) {
+            return Class::Host;
         }
         if p.starts_with("/proc") || p.starts_with("/sys") || p.starts_with("/dev") {
             return Class::Uncacheable(format!("reads {}", p.display()));
@@ -189,6 +199,12 @@ mod tests {
         assert_eq!(r("/src/proj/out/../../../etc/passwd", &file), Class::Host);
         assert_eq!(r("/usr/include/stdio.h", &file), Class::Host);
         assert_eq!(r("/dev/null", &file), Class::Drop);
+        assert_eq!(r("/dev/null/x", &Observation::Absent), Class::Drop);
+        assert_eq!(
+            r("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", &file),
+            Class::Host
+        );
+        assert!(matches!(r("/sys/fs/cgroup/memory.max", &file), Class::Uncacheable(_)));
         assert_eq!(r("/proc/42/maps", &file), Class::Drop);
         assert!(matches!(r("/proc/7/maps", &file), Class::Uncacheable(_)));
         assert!(matches!(r("/tmp/x", &file), Class::Uncacheable(_)));
