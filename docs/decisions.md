@@ -113,7 +113,9 @@ Not relaxed: the prior existence of a file the action deletes (`rm x` fails if `
 
 **Milestone:** M1. mke2fs (via apexer) stats every block device in `/proc/mounts` (`/dev/loopN` for snaps, `/dev/fuse`) to check whether its target is mounted. Non-content observations under `/dev` are dropped; content reads and listings of `/dev` still make an action uncacheable.
 
-**Replay-divergence risk:** a tool whose output depends on which device nodes exist. None known in AOSP.
+mke2fs also reads `/proc/swaps` (dropped: the target must not be an active swap device, and its Used column changes constantly) and `/sys/fs/ext4/features/lazy_itable_init` (verified as a host fact: it sets mke2fs's default and can change the image).
+
+**Replay-divergence risk:** a tool whose output depends on which device nodes exist or on swap state. None known in AOSP.
 
 ## Plan inconsistency found
 

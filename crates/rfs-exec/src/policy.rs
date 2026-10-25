@@ -55,6 +55,9 @@ const HOST_PSEUDO_FILES: &[&str] = &[
     "/sys/kernel/mm/transparent_hugepage/enabled",
     "/sys/kernel/mm/transparent_hugepage/shmem_enabled",
     "/sys/kernel/mm/hugepages",
+    // mke2fs (apexer) picks its lazy_itable_init default from this, which
+    // can change the image it writes, so it is verified, not dropped.
+    "/sys/fs/ext4/features/lazy_itable_init",
 ];
 
 /// Prefixes of the same kind: CPU topology, cache sizes and microcode
@@ -77,6 +80,12 @@ const RESOURCE_LIMITS: &[&str] = &["/sys/fs/cgroup", "/proc/cgroups"];
 /// replays stale ones; such an output is not reproducible in a clean build
 /// either.
 const NET_PROBES: &[&str] = &["/proc/net/if_inet6", "/proc/self/net/if_inet6"];
+
+/// mke2fs checks its target isn't an active swap device. The "Used" column
+/// changes constantly, so it can't be verified. Replay-divergence risk: none
+/// for image files, which are never swap devices; writing to an active swap
+/// device would fail the action, not change its output.
+const SWAP_PROBES: &[&str] = &["/proc/swaps"];
 
 /// HotSpot's perf-data directory (`/tmp/hsperfdata_<user>`, always /tmp, not
 /// $TMPDIR). Every JVM lists it to clean up files of dead JVMs and maps its own
@@ -154,7 +163,7 @@ impl Policy {
         }
         if VOLATILE_HOST_FACTS.contains(&s.as_ref())
             || RESOURCE_LIMITS.iter().any(|r| p.starts_with(r))
-            || NET_PROBES.iter().any(|r| p == Path::new(r))
+            || NET_PROBES.iter().chain(SWAP_PROBES).any(|r| p == Path::new(r))
             || is_hsperfdata(p)
         {
             return Some(Class::Drop);
@@ -261,6 +270,8 @@ mod tests {
         assert_eq!(r("/sys/fs/cgroup/user.slice/memory.max", &file), Class::Drop);
         assert_eq!(r("/proc/cgroups", &file), Class::Drop);
         assert_eq!(r("/proc/net/if_inet6", &file), Class::Drop);
+        assert_eq!(r("/proc/swaps", &file), Class::Drop);
+        assert_eq!(r("/sys/fs/ext4/features/lazy_itable_init", &file), Class::Host);
         let dev_stat = Observation::Stat {
             kind: rfs_store::FileKind::Other,
             size: None,
