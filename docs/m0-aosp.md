@@ -62,3 +62,17 @@ martin's tree is AOSP 15 (`android-15.0.0_r1`), not 16 as the plan targets. `lib
 - Every build failed on one aapt2 `symbol_inject` action until A7 was fixed.
 - Two plain builds were bit-identical; recorded outputs matched plain.
 - 5026/5355 actions were uncacheable. Fixed in `policy.rs`: `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size` (glibc malloc, almost every process) is now a verified host read, and lookups under `/dev/null/` (rustc) are dropped. Not fixed, all from the JVM: `/sys/fs/cgroup`, `/sys/devices`, `/proc/cgroups`, `/tmp/hsperfdata_<user>`, and `socket(AF_INET/AF_INET6)`. Whether Java is in scope is plan section 7's open "ART/Java in M1" decision.
+
+## Native run: `libbase.so`, 2026-10-25
+
+martin chose native libbase only for M0 (Java to M1). Target: `out/soong/.intermediates/system/libbase/libbase/android_x86_64_shared/<hash>/libbase.so`, 578 actions after a clean, header `android-base/strings.h`.
+
+| step | result |
+|---|---|
+| 1 record | 578 recorded, 0 uncacheable or failed, 197.2 s |
+| 2 plain ×2 | bit-identical, 172.4 s / 175.6 s; recorded = plain |
+| 3 replay | 578/578 hits, all 584 outputs bit-identical, 28.8 s |
+| 4 touch | 6 predicted, 6 ran, all hits |
+| 5 edit | 6 of 6 predicted ran, all 4 in-module direct dependents reran, result = plain clean build, 30.3 s |
+
+Step 5 first reported a failure from the script itself: `ninja -t deps` lists stale dependents from the earlier, wider build (art, host objects). The script now limits them to MODULE's outputs. Overhead: recording costs +14% over a plain build; a full replay takes 17% of it.

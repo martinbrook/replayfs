@@ -180,7 +180,9 @@ RAN=$(wc -l < "$S/touch.jsonl"); HITS=$($PYLOG count "$S/touch.jsonl" hit)
 
 echo "== 5. edit $(basename "$HEADER")"
 nj -t deps > "$S/deps.txt"
-$PYLOG deps "$DIR" "$HEADER" < "$S/deps.txt" | sort -u > "$S/direct.list"
+# .ninja_deps covers the whole graph, including stale entries from wider
+# builds: keep only outputs in MODULE's closure.
+$PYLOG deps "$DIR" "$HEADER" < "$S/deps.txt" | sort -u | comm -12 - <(sort -u "$S/outputs.list") > "$S/direct.list"
 # Code-changing edit, so object files really change: a used static string in
 # every translation unit that includes the header.
 python3 -I - "$HEADER" <<'EOF'
@@ -198,6 +200,7 @@ wrapped edit || fail "incremental build after edit failed"
 TIME[edit]=$(secs "$t0" "$(now)"); cut_log edit "$m"; $PYLOG summary "$S/edit.jsonl"
 RAN=$(wc -l < "$S/edit.jsonl")
 $PYLOG outs "$S/edit.jsonl" miss | sort -u > "$S/edit-miss.list"
+[ -s "$S/direct.list" ] || fail "no action in $MODULE lists the header in its depfile; pick another HEADER"
 MISSING_DIRECT=$(comm -23 "$S/direct.list" "$S/edit-miss.list")
 [ -z "$MISSING_DIRECT" ] && pass "all $(wc -l < "$S/direct.list") actions whose depfile lists the header reran" \
   || fail "depend on the header but did not rerun: $(echo "$MISSING_DIRECT" | head -3 | tr '\n' ' ')"

@@ -72,4 +72,4 @@ PASS
 
 Negative control: with negative lookups dropped from records, step 5 fails (main.c.o is replayed with the stale header), so the test does catch the hazard it is meant to catch.
 
-**Not done yet:** the same test on one AOSP module. The script is `tests/m0/aosp-exit-test.sh` and needs an AOSP tree; see [m0-aosp.md](m0-aosp.md). It also reports the timing overhead numbers (plain vs. record vs. replay).
+**AOSP module:** `tests/m0/aosp-exit-test.sh` on native libbase (AOSP 15, not 16): see [m0-aosp.md](m0-aosp.md) for results and timing overhead.
