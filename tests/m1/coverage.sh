@@ -156,6 +156,12 @@ rep = {tuple(e["outs"]) for e in map(json.loads, open(sys.argv[2])) if e["result
 print(len(rec - rep))' "$S/record.jsonl" "$S/replay.jsonl")
   [ "$MISSED" = 0 ] && pass "every recorded action replayed (${TIME[replay]}s)" \
     || fail "$MISSED recorded actions did not hit on replay"
+  # Why: first mismatching read of each replay miss (rule, output, path).
+  python3 -I -c '
+import json, sys
+for e in map(json.loads, open(sys.argv[1])):
+    if e["result"] == "miss":
+        print(e.get("rule"), (e.get("outs") or ["?"])[0], e.get("mismatch"), sep="\t")' "$S/replay.jsonl" > "$S/replay-misses.tsv"
   [ -s "$S/replay.diff" ] && fail "$(wc -l < "$S/replay.diff") of $REC recorded outputs differ after replay ($S/replay.diff)" \
     || pass "$REC recorded outputs bit-identical after replay"
 fi
