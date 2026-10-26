@@ -99,7 +99,8 @@ restore_keep() { if [ -s "$K.list" ] && [ -f "$K.tar" ]; then tar -C "$TOP" -xf 
 keep_noinput() {
   restore_keep
   nj -n -t clean "${TGT[@]}" | sed -n 's/^Remove //p' > "$S/clean.list"
-  (cd "$TOP" && xargs -r -a "$S/clean.list" env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" -t query) \
+  # One graph load per batch (~60 s on full droid): use the largest batches the kernel allows.
+  (cd "$TOP" && xargs -r -s $(($(getconf ARG_MAX) - 65536)) -a "$S/clean.list" env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" -t query) \
     | $PYLOG noinput | sort -u > "$S/keep.list"
   # A file a killed run deleted is still in the old tar: keep using it.
   if [ -s "$S/keep.list" ] && (cd "$TOP" && xargs -a "$S/keep.list" ls >/dev/null 2>&1); then
