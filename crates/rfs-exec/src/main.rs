@@ -305,9 +305,12 @@ impl Ctx {
             .cloned()
             .collect();
         while let Some(d) = stack.pop() {
-            for e in fs::read_dir(&d)? {
+            for e in fs::read_dir(&d).with_context(|| format!("listing {}", d.display()))? {
                 let p = e?.path();
-                if p.symlink_metadata()?.is_dir() {
+                if p.symlink_metadata()
+                    .with_context(|| format!("capturing {}", p.display()))?
+                    .is_dir()
+                {
                     stack.push(p.clone());
                 }
                 paths.insert(p);
@@ -319,11 +322,15 @@ impl Ctx {
                 Err(e) if rfs_store::observe::is_absent(&e) => Output::Deleted,
                 Err(e) => return Err(e).with_context(|| format!("capturing {}", path.display())),
                 Ok(m) if m.file_type().is_symlink() => Output::Symlink {
-                    target: fs::read_link(&path)?,
+                    target: fs::read_link(&path).with_context(|| format!("capturing {}", path.display()))?,
                 },
                 Ok(m) if m.is_dir() => Output::Dir,
                 Ok(m) if m.is_file() => Output::File {
-                    blob: self.store.cas.put_file(&path)?,
+                    blob: self
+                        .store
+                        .cas
+                        .put_file(&path)
+                        .with_context(|| format!("capturing {}", path.display()))?,
                     exec: m.permissions().mode() & 0o111 != 0,
                 },
                 Ok(_) => {
@@ -414,7 +421,12 @@ impl Ctx {
                 Class::Uncacheable(why) => uncacheable.push(why),
             }
         }
-        let mut writes = self.capture_writes(&trace, &mut uncacheable)?;
+        // The action has already run; failing to capture an output (e.g. a
+        // file it left unreadable) must not fail the build, only the record.
+        let mut writes = self.capture_writes(&trace, &mut uncacheable).unwrap_or_else(|e| {
+            uncacheable.push(format!("could not capture outputs: {e:#}"));
+            Vec::new()
+        });
         for o in &self.policy.declared_outputs {
             let state = writes.iter().find(|w| &normalize(&w.path) == o).map(|w| &w.out);
             match state {
