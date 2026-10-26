@@ -212,6 +212,8 @@ struct Tracer<'a> {
     replaced: HashSet<PathBuf>,
     /// Rename destinations that were directories.
     renamed_dirs: HashSet<PathBuf>,
+    /// Directories the action created with mkdir.
+    made_dirs: HashSet<PathBuf>,
     taints: Vec<Taint>,
     taint_set: HashSet<Taint>,
     /// getdents in progress: (tid, fd) -> (dir, names seen so far).
@@ -627,6 +629,9 @@ impl<'a> Tracer<'a> {
             }
             Op::Create { path } => {
                 if ok {
+                    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                        self.made_dirs.insert(path.clone());
+                    }
                     self.write(path);
                 } else if err == Some(EEXIST) {
                     self.observe_kind(&path, false);
@@ -692,11 +697,14 @@ impl<'a> Tracer<'a> {
             let r = observe::observe_dir(&dir, &|p| written.contains(p));
             self.observe(&dir, true, r);
         }
-        // "Directory D exists / is absent", where the action wrote below D:
-        // whatever D's prior state, the action ends with D a directory, and
-        // replay creates it. Dropping these keeps scratch roots (sbox's
-        // out/soong/.temp/sbox, `mkdir -p` of an output dir) out of the key.
-        let mut ancestors: HashSet<&Path> = HashSet::new();
+        // "Directory D exists / is absent", where the action wrote below D
+        // or created D itself: whatever D's prior state, the action ends with
+        // D a directory, and replay creates it. Dropping these keeps scratch
+        // roots (sbox's out/soong/.temp/sbox, `mkdir -p` of an output dir)
+        // and undeclared scratch dirs that survive a clean (zipsync's
+        // aapt2/reszip/<name>.flata) out of the key. A different listing of
+        // D is still a miss.
+        let mut ancestors: HashSet<&Path> = self.made_dirs.iter().map(PathBuf::as_path).collect();
         for w in self.written_set.iter().chain(self.written_real.iter()) {
             ancestors.extend(w.ancestors().skip(1));
         }
@@ -829,6 +837,7 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         read_real: HashMap::new(),
         replaced: HashSet::new(),
         renamed_dirs: HashSet::new(),
+        made_dirs: HashSet::new(),
         taints: Vec::new(),
         taint_set: HashSet::new(),
         listings: HashMap::new(),

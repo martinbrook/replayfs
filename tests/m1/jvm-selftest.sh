@@ -19,6 +19,11 @@
 #     record and present at replay -> hit; appended to instead -> miss
 # 11. files that appear under a directory the action renames into place, then
 #     read (genrule `mv temp/absl include/`) -> hit on rerun
+# 12. undeclared scratch dir the action wipes and recreates (zipsync's
+#     aapt2/reszip/<name>.flata), absent at record and left over at replay
+#     -> hit. A stale file inside a dir the action made is also a hit: the
+#     listing of a self-made dir is not an input, so replay gives the
+#     clean-build result (docs/decisions.md C8)
 #
 #   JAVA_HOME  JDK to use (default: javac on PATH; on AOSP use prebuilts/jdk/jdk21/linux-x86)
 set -uo pipefail
@@ -95,5 +100,13 @@ rm -f "$W/out/G"; app; check "  present at replay: must rerun" miss
 mvd() { (cd "$W" && "$RFS_EXEC" --out "$W/out/M" -- /bin/sh -c 'mkdir -p sb/tmp/a sb/inc && cp src/A.java sb/tmp/a/x.h && mv sb/tmp/a sb/inc/ && cat sb/inc/a/x.h > out/M && rm -rf sb'); }
 mvd; check "file under a renamed dir" miss
 mvd; check "  rerun" hit
+
+scr() { (cd "$W" && "$RFS_EXEC" --out "$W/out/N" -- /bin/sh -c 'test -d out/scr; rm -rf out/scr; mkdir out/scr; ls out/scr > out/N'); }
+rm -rf "$W/out/scr"; scr; check "scratch dir made by the action" miss
+rm -f "$W/out/N"; scr; check "  left over at replay" hit
+scrl() { (cd "$W" && "$RFS_EXEC" --out "$W/out/L" -- /bin/sh -c 'mkdir -p out/scl; ls out/scl > out/L'); }
+rm -rf "$W/out/scl"; scrl; check "listed scratch dir" miss
+echo x > "$W/out/scl/stale"; rm -f "$W/out/L"; scrl; check "  stale file in it at replay (clean-build result)" hit
+[ -s "$W/out/L" ] && { echo "FAIL: replayed out/L lists the stale file"; FAILS=$((FAILS + 1)); }
 
 [ "$FAILS" = 0 ] && echo PASS || { echo "FAIL ($FAILS)"; exit 1; }

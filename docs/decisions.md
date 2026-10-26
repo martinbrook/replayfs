@@ -105,12 +105,15 @@ Records store absolute paths, so they only replay in the same checkout location.
 **Milestone:** M1. Found on the AOSP libbase replay: sbox genrules, protoc, kotlinc and aconfig actions missed on every replay, because their records held "directory exists" for scratch dirs they create and delete themselves (`out/soong/.temp/sbox`, `proto0.tmp/com/google/..`, `kotlinc/srcJars/..`).
 
 - Reads spelled with `..` are resolved by the kernel at observation time and dropped if they land on something the action wrote (file, or `d/..` naming a written directory).
-- Existence, kind or absence of a directory the action later wrote *below* is dropped: whatever its prior state, the action ends with it a directory, and replay creates it. Listings and content reads are kept.
+- Existence, kind or absence of a directory the action later wrote *below*, or created itself with `mkdir`, is dropped: whatever its prior state, the action ends with it a directory, and replay creates it. Listings and content reads are kept. The `mkdir` case was found on AOSP 16 droid: zipsync extracts into an undeclared `aapt2/reszip/<name>.flata` dir that survives the clean, so all 163 `aapt2CompileZip` actions (and unzipAAR's `aar/values`) missed on replay.
+- A listing of a directory the action itself created is not an input (already true since M0). If a leftover file sits in such a dir at lookup, replay gives the clean-build result, not what rerunning in the dirty tree would give.
 
 - Files below a directory the action renamed into place are self-written (genrules `mv temp/absl my_include_dir/`, then sbox reads them). Renaming an *input* directory still taints the action (`InputDirMoved`).
 - "x was absent", where the action's first write to x replaced it whole (O_TRUNC/O_EXCL open, rename onto it, successful unlink), is dropped. Found on AOSP 16: rustc probes and then writes an undeclared `<out>.rlib.d.raw`, which survives a clean, so every Rust action missed on replay. Appending to x (O_APPEND without O_TRUNC) keeps the observation.
 
 **Replay-divergence risk:** an action that writes x differently depending on whether x existed before (without reading it), e.g. a "first run" marker; or one whose output depends on whether one of its output's ancestor directories already existed, without a listing or content read of it. A `mkdir` without `-p` that fails would fail the action, which isn't recorded.
+
+Not relaxed (AOSP 16 droid, about 50 rustc/clippy misses): a listing of a *search* directory (rustc `-L`) that another, unrelated edge writes into (`meta_lic` from licenseMetadataRule). Whether the sibling's file exists at lookup depends on Ninja's scheduling, so these miss at random. They stay misses: dropping names from a search-dir listing could hide a new candidate the tool would have picked.
 
 Not relaxed: the prior existence of a file the action deletes (`rm x` fails if `x` is absent, `rm -f x` doesn't, and the tracer can't tell them apart). A leftover `x.tmp` from an earlier write-if-changed run therefore causes a miss, not a wrong replay.
 
