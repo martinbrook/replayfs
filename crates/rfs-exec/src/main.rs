@@ -301,7 +301,9 @@ impl Ctx {
         let mut stack: Vec<PathBuf> = trace
             .renamed_to
             .iter()
-            .filter(|p| paths.contains(*p) && p.is_dir())
+            // Not is_dir(): `ln -sf /sys/kernel/debug d` renames a symlink
+            // into place, and its target is not part of the output.
+            .filter(|p| paths.contains(*p) && p.symlink_metadata().is_ok_and(|m| m.is_dir()))
             .cloned()
             .collect();
         while let Some(d) = stack.pop() {

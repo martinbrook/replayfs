@@ -24,7 +24,11 @@
 #     -> hit. A stale file inside a dir the action made is also a hit: the
 #     listing of a self-made dir is not an input, so replay gives the
 #     clean-build result (docs/decisions.md C8)
-# 13. output the action leaves unreadable (chmod 000; skipped as root) ->
+# 13. `ln -sf` of a symlink to a directory outside the tree (microdroid's
+#     system/d -> /sys/kernel/debug; replacing a link renames it into
+#     place, like toybox ln does): captured as a link, target not listed
+#     -> cacheable, and hits on rerun
+# 14. output the action leaves unreadable (chmod 000; skipped as root) ->
 #     the action still succeeds, record is uncacheable
 #
 #   JAVA_HOME  JDK to use (default: javac on PATH; on AOSP use prebuilts/jdk/jdk21/linux-x86)
@@ -110,6 +114,13 @@ scrl() { (cd "$W" && "$RFS_EXEC" --out "$W/out/L" -- /bin/sh -c 'mkdir -p out/sc
 rm -rf "$W/out/scl"; scrl; check "listed scratch dir" miss
 echo x > "$W/out/scl/stale"; rm -f "$W/out/L"; scrl; check "  stale file in it at replay (clean-build result)" hit
 [ -s "$W/out/L" ] && { echo "FAIL: replayed out/L lists the stale file"; FAILS=$((FAILS + 1)); }
+
+lnk() { (cd "$W" && "$RFS_EXEC" --out "$W/out/K" -- /bin/sh -c 'mkdir -p out/sys && ln -sfn /usr/share out/sys/d && ln -sfn /usr/share out/sys/d && touch out/K'); }
+rm -rf "$W/out/sys"; lnk; check "ln -sf to an out-of-tree dir" miss
+nw=$(tail -1 "$RFS_STORE/log/exec.jsonl" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["writes"])')
+[ "$nw" -le 4 ] || { echo "FAIL: captured $nw writes, link target listed"; FAILS=$((FAILS + 1)); }
+rm -rf "$W/out/sys" "$W/out/K"; lnk; check "  rerun" hit
+[ "$(readlink "$W/out/sys/d")" = /usr/share ] || { echo "FAIL: replayed link wrong"; FAILS=$((FAILS + 1)); }
 
 if [ "$(id -u)" != 0 ]; then
   (cd "$W" && "$RFS_EXEC" --out "$W/out/U" -- /bin/sh -c 'echo u > out/U; chmod 000 out/U') \
