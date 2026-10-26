@@ -210,6 +210,8 @@ struct Tracer<'a> {
     /// or O_EXCL open, rename onto, unlink), so their earlier absence
     /// can't have shaped the result.
     replaced: HashSet<PathBuf>,
+    /// Rename destinations that were directories.
+    renamed_dirs: HashSet<PathBuf>,
     taints: Vec<Taint>,
     taint_set: HashSet<Taint>,
     /// getdents in progress: (tid, fd) -> (dir, names seen so far).
@@ -239,6 +241,10 @@ impl<'a> Tracer<'a> {
     fn was_written(&self, p: &Path) -> bool {
         self.written_set.contains(p)
             || (has_dotdot(p) && real_parent(p).is_some_and(|r| self.written_real.contains(&r)))
+            // Below a directory the action renamed into place (genrules'
+            // `mv temp/absl my_include_dir/`): the entries came with it. A
+            // renamed *input* directory already taints the action.
+            || p.ancestors().skip(1).any(|a| self.renamed_dirs.contains(a))
     }
 
     /// Call before `write` for a whole replacement of `p`.
@@ -641,6 +647,12 @@ impl<'a> Tracer<'a> {
                     self.replace(&to);
                     self.write(from);
                     self.write(to.clone());
+                    if std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_dir()) {
+                        if let Ok(r) = std::fs::canonicalize(&to) {
+                            self.renamed_dirs.insert(r);
+                        }
+                        self.renamed_dirs.insert(to.clone());
+                    }
                     self.renamed_to.push(to);
                 }
             }
@@ -816,6 +828,7 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         written_real: HashSet::new(),
         read_real: HashMap::new(),
         replaced: HashSet::new(),
+        renamed_dirs: HashSet::new(),
         taints: Vec::new(),
         taint_set: HashSet::new(),
         listings: HashMap::new(),

@@ -17,6 +17,8 @@
 #  9. stat of a device node -> cacheable
 # 10. undeclared file probed then created whole (rustc's .d.raw), absent at
 #     record and present at replay -> hit; appended to instead -> miss
+# 11. files that appear under a directory the action renames into place, then
+#     read (genrule `mv temp/absl include/`) -> hit on rerun
 #
 #   JAVA_HOME  JDK to use (default: javac on PATH; on AOSP use prebuilts/jdk/jdk21/linux-x86)
 set -uo pipefail
@@ -89,5 +91,9 @@ rm -f "$W/out/E"; draw; check "  present at replay" hit
 app() { (cd "$W" && "$RFS_EXEC" --out "$W/out/G" -- /bin/sh -c 'echo g >> out/G.log; cp out/G.log out/G'); }
 rm -f "$W/out/G.log"; app; check "undeclared file appended to" miss
 rm -f "$W/out/G"; app; check "  present at replay: must rerun" miss
+
+mvd() { (cd "$W" && "$RFS_EXEC" --out "$W/out/M" -- /bin/sh -c 'mkdir -p sb/tmp/a sb/inc && cp src/A.java sb/tmp/a/x.h && mv sb/tmp/a sb/inc/ && cat sb/inc/a/x.h > out/M && rm -rf sb'); }
+mvd; check "file under a renamed dir" miss
+mvd; check "  rerun" hit
 
 [ "$FAILS" = 0 ] && echo PASS || { echo "FAIL ($FAILS)"; exit 1; }

@@ -53,7 +53,7 @@ These fill gaps in the plan. Three of them contradict the plan as written and ar
 
 Plan 3.5 says reading an env var outside the allowlist makes an action uncacheable. ptrace can't see `getenv()`, so `rfs-exec` runs each action with **only** the allowlisted variables (`RFS_ENV_ALLOW`, default `PATH,LANG,LC_*,TZ,TMPDIR,SOURCE_DATE_EPOCH`), and those values are part of `key0`. A recorded output can't depend on a variable the action never had.
 
-`OUT_DIR` was added to the default allowlist in M1: soong_ui exports it and AOSP commands expand `$OUT_DIR` (header-abi-dumper). Its value is part of `key0`, so no replay risk.
+`OUT_DIR` and `JAVA_HOME` were added to the default allowlist in M1 (genrule scripts `exec java`; `tests/m1/coverage.sh` puts the tree's JDK on PATH like soong_ui's `out/.path/java`): soong_ui exports it and AOSP commands expand `$OUT_DIR` (header-abi-dumper). Its value is part of `key0`, so no replay risk.
 
 Cost: an action that needs e.g. `HOME` or `OUT_DIR` fails under `rfs-exec` until the variable is added to the allowlist. That is visible (the build breaks), not silent.
 
@@ -105,6 +105,7 @@ Records store absolute paths, so they only replay in the same checkout location.
 - Reads spelled with `..` are resolved by the kernel at observation time and dropped if they land on something the action wrote (file, or `d/..` naming a written directory).
 - Existence, kind or absence of a directory the action later wrote *below* is dropped: whatever its prior state, the action ends with it a directory, and replay creates it. Listings and content reads are kept.
 
+- Files below a directory the action renamed into place are self-written (genrules `mv temp/absl my_include_dir/`, then sbox reads them). Renaming an *input* directory still taints the action (`InputDirMoved`).
 - "x was absent", where the action's first write to x replaced it whole (O_TRUNC/O_EXCL open, rename onto it, successful unlink), is dropped. Found on AOSP 16: rustc probes and then writes an undeclared `<out>.rlib.d.raw`, which survives a clean, so every Rust action missed on replay. Appending to x (O_APPEND without O_TRUNC) keeps the observation.
 
 **Replay-divergence risk:** an action that writes x differently depending on whether x existed before (without reading it), e.g. a "first run" marker; or one whose output depends on whether one of its output's ancestor directories already existed, without a listing or content read of it. A `mkdir` without `-p` that fails would fail the action, which isn't recorded.
