@@ -84,7 +84,10 @@ NINJA_FILE=out/combined-$PRODUCT.ninja
 # genrule scripts (metalava-antlr4-tool) `exec java`.
 JDK=$(ls -d "$TOP"/prebuilts/jdk/jdk21/linux-x86 "$TOP"/prebuilts/jdk/jdk*/linux-x86 2>/dev/null | head -1)
 ACTION_PATH=$TOP/prebuilts/build-tools/path/linux-x86:$TOP/prebuilts/build-tools/linux-x86/bin${JDK:+:$JDK/bin}:/usr/bin:/bin
-ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR=out ${JDK:+JAVA_HOME="$JDK"} RFS_STORE="$RFS_STORE" RFS_ROOT="$RFS_ROOT"
+# Rust code reads TARGET_BUILD_VARIANT at compile time (authfs_service's
+# env!()); soong_ui exports it and TARGET_PRODUCT from lunch.
+ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR=out ${JDK:+JAVA_HOME="$JDK"}
+      TARGET_PRODUCT="$PRODUCT" TARGET_BUILD_VARIANT="${LUNCH##*-}" PYTHONDONTWRITEBYTECODE=1 RFS_STORE="$RFS_STORE" RFS_ROOT="$RFS_ROOT"
       ${RFS_ENV_ALLOW:+RFS_ENV_ALLOW="$RFS_ENV_ALLOW"}
       ${RFS_HOST_PREFIXES:+RFS_HOST_PREFIXES="$RFS_HOST_PREFIXES"})
 nj() { (cd "$TOP" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }

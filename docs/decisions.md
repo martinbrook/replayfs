@@ -55,6 +55,8 @@ Plan 3.5 says reading an env var outside the allowlist makes an action uncacheab
 
 `OUT_DIR` and `JAVA_HOME` were added to the default allowlist in M1 (genrule scripts `exec java`; `tests/m1/coverage.sh` puts the tree's JDK on PATH like soong_ui's `out/.path/java`): soong_ui exports it and AOSP commands expand `$OUT_DIR` (header-abi-dumper). Its value is part of `key0`, so no replay risk.
 
+AOSP 16 full droid (run 2) failed on a Rust action that reads `TARGET_BUILD_VARIANT` with `env!()`. The default allowlist now also has the rest of what soong_ui passes to Ninja (`build/soong/ui/build/ninja.go`): `TARGET_PRODUCT`, `TARGET_BUILD_VARIANT`, `TARGET_BUILD_APPS`, `PYTHONDONTWRITEBYTECODE`, `EMMA_INSTRUMENT_FRAMEWORK`, `BUILD_BROKEN_INCORRECT_PARTITION_IMAGES`, `SOONG_USE_PARTIAL_COMPILE`, `RUST_BACKTRACE`, `RUST_LOG`. Left out on purpose: `HOME`, `USER`, `PWD` (per user/machine, would split the cache), `CCACHE_*`, `ASAN_*`, `TOOLCHAIN_RUSAGE_OUTPUT`, `SOONG_METRICS_AGGREGATION_DIR`, `CIPD_PROXY_URL`. All values are in `key0`; a different lunch variant is a different key, never a wrong hit.
+
 Cost: an action that needs e.g. `HOME` or `OUT_DIR` fails under `rfs-exec` until the variable is added to the allowlist. That is visible (the build breaks), not silent.
 
 ### C2. Out-of-tree negative lookups are verified, not uncacheable (contradicts plan 3.5)

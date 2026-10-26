@@ -48,8 +48,13 @@ use serde_json::json;
 /// Environment passed to actions. Everything else is removed, which is how M0
 /// enforces plan 3.5's "env vars outside the allowlist" rule: ptrace cannot
 /// see getenv(), so the action simply never gets them.
-pub const DEFAULT_ENV_ALLOW: &str =
-    "PATH,OUT_DIR,JAVA_HOME,LANG,LC_ALL,LC_CTYPE,LC_MESSAGES,LC_COLLATE,TZ,TMPDIR,SOURCE_DATE_EPOCH";
+/// The AOSP part is what soong_ui passes to Ninja (build/soong/ui/build/ninja.go)
+/// minus per-user, per-machine and metrics variables (HOME, USER, PWD,
+/// CCACHE_*, ASAN_*, TOOLCHAIN_RUSAGE_OUTPUT, SOONG_METRICS_*, CIPD_PROXY_URL).
+pub const DEFAULT_ENV_ALLOW: &str = "PATH,OUT_DIR,JAVA_HOME,LANG,LC_ALL,LC_CTYPE,LC_MESSAGES,LC_COLLATE,TZ,TMPDIR,\
+     SOURCE_DATE_EPOCH,TARGET_PRODUCT,TARGET_BUILD_VARIANT,TARGET_BUILD_APPS,PYTHONDONTWRITEBYTECODE,\
+     EMMA_INSTRUMENT_FRAMEWORK,BUILD_BROKEN_INCORRECT_PARTITION_IMAGES,SOONG_USE_PARTIAL_COMPILE,\
+     RUST_BACKTRACE,RUST_LOG";
 pub const DEFAULT_HOST_PREFIXES: &str = "/usr:/lib:/lib32:/lib64:/libx32:/bin:/sbin:/etc:/opt";
 
 #[derive(Debug, Default)]

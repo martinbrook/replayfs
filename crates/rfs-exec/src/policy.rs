@@ -100,6 +100,19 @@ fn is_hsperfdata(p: &Path) -> bool {
         .is_some_and(|n| n.starts_with("hsperfdata_"))
 }
 
+/// Lock files of JVM libraries that extract a native library to the temp dir
+/// under a random name (`jansi-<ver>-<uuid>-libjansi.so.lck`, used by
+/// kotlinc; `sqlite-<ver>-<uuid>-libsqlitejdbc.so.lck`). At startup each JVM
+/// scans the temp dir and deletes extracted libraries whose `.lck` is gone,
+/// so it probes other processes' lock files. Replay-divergence risk: none
+/// known; every JVM extracts its own copy from its jar (a read that stays
+/// in the record) and never loads another process's.
+fn is_jvm_native_lock(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| (n.starts_with("jansi-") || n.starts_with("sqlite-")) && n.ends_with(".lck"))
+}
+
 const HARMLESS_DEVICES: &[&str] = &[
     "/dev/null",
     "/dev/zero",
@@ -165,6 +178,7 @@ impl Policy {
             || RESOURCE_LIMITS.iter().any(|r| p.starts_with(r))
             || NET_PROBES.iter().chain(SWAP_PROBES).any(|r| p == Path::new(r))
             || is_hsperfdata(p)
+            || (is_jvm_native_lock(p) && p.parent().is_some_and(|d| self.tmp_dirs.iter().any(|t| t == d)))
         {
             return Some(Class::Drop);
         }
@@ -288,6 +302,16 @@ mod tests {
         assert_eq!(r("/tmp/hsperfdata_u", &file), Class::Drop);
         assert_eq!(r("/tmp/hsperfdata_u/123", &Observation::Absent), Class::Drop);
         assert_eq!(p.classify_write(Path::new("/tmp/hsperfdata_u/123"), &pids), Class::Drop);
+        assert_eq!(r("/tmp/jansi-2.4.0-0a1b-libjansi.so.lck", &file), Class::Drop);
+        assert_eq!(
+            r("/tmp/sqlite-3.28.0-0a1b-libsqlitejdbc.so.lck", &dev_stat),
+            Class::Drop
+        );
+        assert!(matches!(
+            r("/tmp/jansi-2.4.0-0a1b-libjansi.so", &file),
+            Class::Uncacheable(_)
+        ));
+        assert!(matches!(r("/tmp/d/jansi-x.lck", &file), Class::Uncacheable(_)));
         assert_eq!(r("/proc/42/maps", &file), Class::Drop);
         assert!(matches!(r("/proc/7/maps", &file), Class::Uncacheable(_)));
         assert!(matches!(r("/tmp/x", &file), Class::Uncacheable(_)));
