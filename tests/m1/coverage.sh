@@ -104,11 +104,11 @@ keep_noinput() {
   (cd "$TOP" && xargs -r -s $(($(getconf ARG_MAX) - 65536)) -a "$S/clean.list" env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" -t query) \
     | $PYLOG noinput | sort -u > "$S/keep.list"
   # A file a killed run deleted is still in the old tar: keep using it.
-  if [ -s "$S/keep.list" ] && (cd "$TOP" && xargs -a "$S/keep.list" ls >/dev/null 2>&1); then
+  if [ -s "$S/keep.list" ] && (cd "$TOP" && xargs -a "$S/keep.list" ls -d >/dev/null 2>&1); then
     cp "$S/keep.list" "$K.list" && tar -C "$TOP" -cf "$K.tar" -T "$K.list"
   fi
   echo "   kept $(wc -l < "$S/keep.list") no-input outputs across cleans"
-  missing=$(cd "$TOP" && xargs -r -a "$S/keep.list" ls 2>&1 >/dev/null | wc -l)
+  missing=$(cd "$TOP" && xargs -r -a "$S/keep.list" ls -d 2>&1 >/dev/null | wc -l)
   [ "$missing" = 0 ] || die "$missing no-input outputs are missing and not in $K.tar (rerun without SKIP_SOONG)"
 }
 clean() {
