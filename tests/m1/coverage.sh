@@ -63,6 +63,7 @@ import json, sys
 for l in open(sys.argv[1]):
     for o in json.loads(l).get("outs") or []: print(o)' "$1" >> "$ALL_OUTS"; true; }
 merge_outs "$WORK/steps/record.jsonl"
+[ -f "$ALL_OUTS" ] && sort -u -o "$ALL_OUTS" "$ALL_OUTS"
 rm -rf "$WORK/store" "$WORK/steps"
 mkdir -p "$WORK/steps"
 export RFS_STORE=$WORK/store RFS_ROOT=$TOP
@@ -98,7 +99,7 @@ K=$WORK/keep
 restore_keep() { if [ -s "$K.list" ] && [ -f "$K.tar" ]; then tar -C "$TOP" -xf "$K.tar"; fi; }
 keep_noinput() {
   restore_keep
-  nj -n -t clean "${TGT[@]}" | sed -n 's/^Remove //p' > "$S/clean.list"
+  nj -n -t clean "${TGT[@]}" | sed -n 's/^Remove //p' | sort -u > "$S/clean.list"
   # One graph load per batch (~60 s on full droid): use the largest batches the kernel allows.
   (cd "$TOP" && xargs -r -s $(($(getconf ARG_MAX) - 65536)) -a "$S/clean.list" env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" -t query) \
     | $PYLOG noinput | sort -u > "$S/keep.list"
