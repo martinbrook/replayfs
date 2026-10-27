@@ -94,3 +94,24 @@ fn path_search_misses_are_negative_lookups() {
         t.reads
     );
 }
+
+/// exit_group while sibling threads sit in syscall stops (ld.lld's worker
+/// threads on AOSP 16): ptrace calls on a thread killed in its stop fail with
+/// ESRCH. That must not end tracing, or the tracees are never reaped.
+#[test]
+fn exit_group_with_threads_in_syscalls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().canonicalize().unwrap();
+    let script = "python3 -I -c '
+import os, threading, time
+def spin():
+    while True:
+        os.stat(\"/\"); os.getpid()
+for _ in range(16):
+    threading.Thread(target=spin, daemon=True).start()
+time.sleep(0.05)
+os._exit(0)'";
+    for _ in 0..200 {
+        assert_eq!(run(&d, script).exit, Exit::Code(0));
+    }
+}

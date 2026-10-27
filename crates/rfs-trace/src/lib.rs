@@ -121,7 +121,9 @@ struct SyscallInfo {
     data: [u64; 8],
 }
 
-fn syscall_info(pid: Pid) -> Result<SyscallInfo> {
+/// `None`: the tracee is no longer in a ptrace stop (a sibling thread's
+/// exit_group killed it); its exit is reported by a later waitpid.
+fn syscall_info(pid: Pid) -> Result<Option<SyscallInfo>> {
     let mut info = SyscallInfo::default();
     let r = unsafe {
         libc::ptrace(
@@ -132,9 +134,13 @@ fn syscall_info(pid: Pid) -> Result<SyscallInfo> {
         )
     };
     if r < 0 {
-        bail!("PTRACE_GET_SYSCALL_INFO({pid}): {}", std::io::Error::last_os_error());
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        bail!("PTRACE_GET_SYSCALL_INFO({pid}): {e}");
     }
-    Ok(info)
+    Ok(Some(info))
 }
 
 /// Decoded syscall, with paths resolved at entry (before the syscall can
@@ -864,6 +870,30 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         };
     };
 
+    let r = trace_loop(&mut t, child, &mut exit, resume);
+    if let Err(e) = r {
+        // Don't leave tracees stopped: nobody would reap them, and whoever
+        // holds their pipes (rfs-exec's tee threads) would wait forever.
+        for pid in t.procs.keys() {
+            let _ = nix::sys::signal::kill(*pid, Signal::SIGKILL);
+        }
+        let _ = nix::sys::signal::kill(child, Signal::SIGKILL);
+        while !matches!(
+            waitpid(None, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD)),
+            Err(nix::errno::Errno::ECHILD)
+        ) {}
+        return Err(e);
+    }
+    let exit = exit.context("root process exit status never seen")?;
+    Ok(t.finish(exit))
+}
+
+fn trace_loop(
+    t: &mut Tracer,
+    child: Pid,
+    exit: &mut Option<Exit>,
+    resume: impl Fn(&Tracer, Pid, Option<Signal>),
+) -> Result<()> {
     loop {
         let status = match waitpid(None, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD)) {
             Ok(s) => s,
@@ -873,48 +903,57 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         };
         match status {
             WaitStatus::PtraceEvent(pid, _, ev) if ev == Event::PTRACE_EVENT_SECCOMP as i32 => {
-                let info = syscall_info(pid)?;
+                let Some(info) = syscall_info(pid)? else { continue };
                 if info.op != OP_SECCOMP {
-                    bail!("expected seccomp stop for {pid}, got op {}", info.op);
+                    // Not seen in practice; don't guess what it did.
+                    t.taint(
+                        TaintKind::Unobservable,
+                        format!("seccomp stop of {pid} reported op {}", info.op),
+                    );
+                    resume(t, pid, None);
+                    continue;
                 }
                 let op = t.on_entry(pid, &info);
                 if !matches!(op, Op::Done) {
                     t.procs.entry(pid).or_default().pending = Some(op);
                 }
-                resume(&t, pid, None);
+                resume(t, pid, None);
             }
             WaitStatus::PtraceSyscall(pid) => {
-                let info = syscall_info(pid)?;
+                let Some(info) = syscall_info(pid)? else { continue };
                 let op = t.procs.get_mut(&pid).and_then(|p| p.pending.take());
                 if let (OP_EXIT, Some(op)) = (info.op, op) {
                     t.on_exit(pid, op, info.data[0] as i64);
                 }
-                resume(&t, pid, None);
+                resume(t, pid, None);
             }
             WaitStatus::PtraceEvent(pid, _, ev)
                 if ev == Event::PTRACE_EVENT_FORK as i32
                     || ev == Event::PTRACE_EVENT_VFORK as i32
                     || ev == Event::PTRACE_EVENT_CLONE as i32 =>
             {
-                let new = Pid::from_raw(ptrace::getevent(pid)? as i32);
+                // ESRCH: killed in the stop; the new child is reported on its own.
+                let Ok(new) = ptrace::getevent(pid) else { continue };
+                let new = Pid::from_raw(new as i32);
                 t.pids.insert(new.as_raw());
                 t.procs.entry(new).or_insert(Proc {
                     pending: None,
                     fresh: true,
                 });
-                resume(&t, pid, None);
+                resume(t, pid, None);
             }
             WaitStatus::PtraceEvent(pid, _, ev) if ev == Event::PTRACE_EVENT_EXEC as i32 => {
                 // A non-leader thread that execs takes over the leader's pid.
-                let former = Pid::from_raw(ptrace::getevent(pid)? as i32);
+                let Ok(former) = ptrace::getevent(pid) else { continue };
+                let former = Pid::from_raw(former as i32);
                 if former != pid {
                     if let Some(p) = t.procs.remove(&former) {
                         t.procs.insert(pid, p);
                     }
                 }
-                resume(&t, pid, None);
+                resume(t, pid, None);
             }
-            WaitStatus::PtraceEvent(pid, _, _) => resume(&t, pid, None),
+            WaitStatus::PtraceEvent(pid, _, _) => resume(t, pid, None),
             WaitStatus::Stopped(pid, sig) => {
                 let known = t.procs.get(&pid).map(|p| p.fresh);
                 match (known, sig) {
@@ -923,30 +962,29 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
                     (None, Signal::SIGSTOP) => {
                         t.pids.insert(pid.as_raw());
                         t.procs.insert(pid, Proc::default());
-                        resume(&t, pid, None);
+                        resume(t, pid, None);
                     }
                     (Some(true), Signal::SIGSTOP) => {
                         t.procs.get_mut(&pid).unwrap().fresh = false;
-                        resume(&t, pid, None);
+                        resume(t, pid, None);
                     }
-                    _ => resume(&t, pid, Some(sig)),
+                    _ => resume(t, pid, Some(sig)),
                 }
             }
             WaitStatus::Exited(pid, code) => {
                 t.procs.remove(&pid);
                 if pid == child {
-                    exit = Some(Exit::Code(code));
+                    *exit = Some(Exit::Code(code));
                 }
             }
             WaitStatus::Signaled(pid, sig, _) => {
                 t.procs.remove(&pid);
                 if pid == child {
-                    exit = Some(Exit::Signal(sig as i32));
+                    *exit = Some(Exit::Signal(sig as i32));
                 }
             }
             _ => {}
         }
     }
-    let exit = exit.context("root process exit status never seen")?;
-    Ok(t.finish(exit))
+    Ok(())
 }
