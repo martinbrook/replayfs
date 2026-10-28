@@ -6,6 +6,8 @@
   rfslog.py count SLICE RESULT       number of actions with that result
   rfslog.py outs SLICE [RESULT]      declared outputs of those actions, one per line
   rfslog.py reasons SLICE            "reason<TAB>count", most common first
+  rfslog.py coverage SLICE [TOP]     M1 coverage report (Markdown): cacheable %, uncacheable
+                                     actions by rule and by reason
   rfslog.py hash DIR LIST            "sha256  path" for each path in LIST (MISSING if absent)
   rfslog.py diff A B [EXCLUDE]       paths whose hash differs between two hash files
   rfslog.py deps DIR HEADER          outputs whose `ninja -t deps` (stdin) list HEADER
@@ -28,6 +30,47 @@ def entries(path):
 def reason_key(r):
     # Collapse paths so reasons group: "reads /usr/x/y" -> "reads /usr/x/..."
     return re.sub(r"(/[^/\s:]+/[^/\s:]+)/\S+", r"\1/...", r)
+
+
+def rule_key(rule):
+    # Soong module-scoped rules are m.<module>_<variant>.<name>: group by name.
+    return re.sub(r"^m\.[^.]+\.", "m.*.", rule or "?")
+
+
+def coverage(es, top):
+    """Plan section 4, M1: share of actions that are cacheable. Cacheable =
+    hit or miss (recorded). Failed actions are listed apart: a failed build
+    stops anyway. Console-pool actions never reach rfs-exec's log."""
+    c = collections.Counter(e["result"] for e in es)
+    ok = c["hit"] + c["miss"]
+    denom = ok + c["uncacheable"]
+    pct = 100.0 * ok / denom if denom else 0.0
+    out = [f"# Coverage: {pct:.2f}% cacheable ({ok}/{denom})", ""]
+    out.append("| result | actions |\n|---|---|")
+    out += [f"| {k} | {v} |" for k, v in sorted(c.items())]
+    bad = [e for e in es if e["result"] == "uncacheable"]
+    by_rule = collections.Counter(rule_key(e.get("rule")) for e in bad)
+    all_rule = collections.Counter(rule_key(e.get("rule")) for e in es)
+    out += ["", "## Uncacheable by rule", "", "| rule | uncacheable | of | example output |", "|---|---|---|---|"]
+    ex = {}
+    for e in bad:
+        ex.setdefault(rule_key(e.get("rule")), (e.get("outs") or ["?"])[0])
+    for r, n in by_rule.most_common(40):
+        o = ex[r].replace(top.rstrip("/") + "/", "") if top else ex[r]
+        out.append(f"| `{r}` | {n} | {all_rule[r]} | `{o}` |")
+    # An action counts once per reason class, so the table sums to more than
+    # the number of uncacheable actions when an action has several.
+    by_reason = collections.Counter()
+    for e in bad:
+        for r in {reason_key(x) for x in e.get("uncacheable") or []}:
+            by_reason[r.replace(top.rstrip("/"), "$TOP") if top else r] += 1
+    out += ["", "## Uncacheable by reason (actions)", "", "| reason | actions |", "|---|---|"]
+    out += [f"| `{r}` | {n} |" for r, n in by_reason.most_common(40)]
+    failed = [e for e in es if e["result"] == "failed"]
+    if failed:
+        out += ["", f"## Failed ({len(failed)})", ""]
+        out += [f"- `{rule_key(e.get('rule'))}` exit {e.get('exit')}: `{(e.get('outs') or ['?'])[0]}`" for e in failed[:20]]
+    return "\n".join(out) + "\n"
 
 
 def main(argv):
@@ -65,6 +108,8 @@ def main(argv):
                 c[f"failed: rule {e.get('rule')} exit {e.get('exit')}"] += 1
         for r, n in c.most_common():
             print(f"{r}\t{n}")
+    elif cmd == "coverage":
+        sys.stdout.write(coverage(entries(argv[2]), argv[3] if len(argv) > 3 else ""))
     elif cmd == "hash":
         d, lst = argv[2], argv[3]
         with open(lst) as f:

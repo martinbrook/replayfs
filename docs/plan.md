@@ -177,4 +177,4 @@ The obvious approach is to let the FUSE daemon record accesses. On its own, that
 - [x] Ninja patch vs. a `/bin/sh` shim as the action hook. **Ninja patch** (see [decisions.md](decisions.md#d2)).
 - [ ] Use Buildbarn from day one, or keep a local store until M6.
 - [ ] Fixed mount path vs. root-rewriting for action identity.
-- [ ] Whether ART/Java steps are in scope for M1 or frozen as in the BuildStream work.
+- [x] Whether ART/Java steps are in scope for M1 or frozen as in the BuildStream work. **In scope, on a scoped target on martin's PC** (see [decisions.md](decisions.md#d3)).

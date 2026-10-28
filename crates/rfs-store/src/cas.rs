@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Digest;
 
+const FICLONE: libc::c_ulong = 0x40049409;
+
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn tmp_name(dir: &Path) -> PathBuf {
@@ -65,20 +67,27 @@ impl Cas {
 
     /// Copy a file into the store, hashing the bytes actually copied (so the
     /// digest always matches the blob, even if the source changes meanwhile).
+    /// On reflink filesystems (btrfs, XFS) the blob shares the source's
+    /// extents, so a full AOSP `out/` doesn't need its size again in the store;
+    /// the clone is then hashed from the blob itself.
     pub fn put_file(&self, src: &Path) -> io::Result<Digest> {
         fs::create_dir_all(&self.root)?;
         let tmp = tmp_name(&self.root);
         let mut out = fs::File::create(&tmp)?;
-        let mut inp = fs::File::open(src)?;
+        let inp = fs::File::open(src)?;
+        let cloned = unsafe { libc::ioctl(out.as_raw_fd(), FICLONE as _, inp.as_raw_fd()) } == 0;
+        let mut rd = if cloned { fs::File::open(&tmp)? } else { inp };
         let mut h = blake3::Hasher::new();
         let mut buf = vec![0u8; 256 * 1024];
         loop {
-            let n = inp.read(&mut buf)?;
+            let n = rd.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             h.update(&buf[..n]);
-            out.write_all(&buf[..n])?;
+            if !cloned {
+                out.write_all(&buf[..n])?;
+            }
         }
         drop(out);
         let d = Digest(*h.finalize().as_bytes());
@@ -100,7 +109,6 @@ impl Cas {
         let src = fs::File::open(self.path(d))?;
         let dst = fs::File::create(&tmp)?;
         // FICLONE; fall back to a byte copy.
-        const FICLONE: libc::c_ulong = 0x40049409;
         let cloned = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0;
         if !cloned {
             io::copy(&mut &src, &mut &dst)?;

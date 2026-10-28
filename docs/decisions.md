@@ -35,6 +35,16 @@ Unset, behaviour is unchanged (all 410 upstream tests pass). Console-pool action
 
 **Replay-divergence risk:** none from the hook itself. Soong steps that don't go through Ninja (`soong_build`, Kati) aren't wrapped at all (plan risk 3).
 
+<a id="d3"></a>
+
+## D3. ART/Java in M1: in scope, scoped target first
+
+**Milestone:** M1. **Decided:** 2026-10-25 by martin.
+
+Java tools (javac, turbine, kotlinc, d8/r8, metalava) are made cacheable, not frozen. The ≥ 95% figure is measured on subsets that fit martin's PC (17 GB free disk, 15 GB RAM): the libbase closure, then Java-heavy targets such as framework-minus-apex. The full-droid run (131k actions) waits for a bigger machine. **This deviates from the plan's exit criterion**, which is over the full product.
+
+**Replay-divergence risk:** none from the decision itself; the JVM policy changes carry their own (see [m1.md](m1.md)).
+
 ## Choices made while building M0
 
 These fill gaps in the plan. Three of them contradict the plan as written and are flagged.
@@ -42,6 +52,10 @@ These fill gaps in the plan. Three of them contradict the plan as written and ar
 ### C1. Environment is scrubbed, not checked (contradicts plan 3.5)
 
 Plan 3.5 says reading an env var outside the allowlist makes an action uncacheable. ptrace can't see `getenv()`, so `rfs-exec` runs each action with **only** the allowlisted variables (`RFS_ENV_ALLOW`, default `PATH,LANG,LC_*,TZ,TMPDIR,SOURCE_DATE_EPOCH`), and those values are part of `key0`. A recorded output can't depend on a variable the action never had.
+
+`OUT_DIR` and `JAVA_HOME` were added to the default allowlist in M1 (genrule scripts `exec java`; `tests/m1/coverage.sh` puts the tree's JDK on PATH like soong_ui's `out/.path/java`): soong_ui exports it and AOSP commands expand `$OUT_DIR` (header-abi-dumper). Its value is part of `key0`, so no replay risk.
+
+AOSP 16 full droid (run 2) failed on a Rust action that reads `TARGET_BUILD_VARIANT` with `env!()`. The default allowlist now also has the rest of what soong_ui passes to Ninja (`build/soong/ui/build/ninja.go`): `TARGET_PRODUCT`, `TARGET_BUILD_VARIANT`, `TARGET_BUILD_APPS`, `PYTHONDONTWRITEBYTECODE`, `EMMA_INSTRUMENT_FRAMEWORK`, `BUILD_BROKEN_INCORRECT_PARTITION_IMAGES`, `SOONG_USE_PARTIAL_COMPILE`, `RUST_BACKTRACE`, `RUST_LOG`. Left out on purpose: `HOME`, `USER`, `PWD` (per user/machine, would split the cache), `CCACHE_*`, `ASAN_*`, `TOOLCHAIN_RUSAGE_OUTPUT`, `SOONG_METRICS_AGGREGATION_DIR`, `CIPD_PROXY_URL`. All values are in `key0`; a different lunch variant is a different key, never a wrong hit.
 
 Cost: an action that needs e.g. `HOME` or `OUT_DIR` fails under `rfs-exec` until the variable is added to the allowlist. That is visible (the build breaks), not silent.
 
@@ -63,6 +77,8 @@ Lookup compares content hashes, so `touch` without a content change makes Ninja 
 
 - Stat, existence and readlink observations of an action's own declared outputs (`--out`, `--depfile`) are ignored, so incremental and clean builds share records. Content reads of a declared output are kept (`ar r` on an existing archive depends on the old archive).
 - An action that exits 0 without writing every declared output is uncacheable. Replaying it would leave a clean build without that output. This covers restat-style rules that skip writing an unchanged output.
+- M1 refinement: if a declared output did not exist before the action and still doesn't after (javac's `anno.srcjar` with no annotation processors, metalava's optional API files), the record says "absent" and replay removes any stale copy. A clean run leaves it absent too, so there is no replay risk against a clean build. In an incremental build with a stale copy from an older run, the real tool might leave the stale file where replay removes it. That matches a clean build, which is the oracle. The restat case (output existed and was left alone) stays uncacheable unless the action read it.
+- M1: a declared output that existed, was **content-read** by the action and left alone (`cmp -s new old || mv new old`, `symbols_map -write_if_changed`) is recorded as an output with that content. The content read is in the record, so a hit needs the same old content, and replay writes back exactly that. Replay-divergence risk: none against a real run, except the mtime, which replay always renews (see above).
 - Plan 3.4 suggests a replay with identical content could keep the old mtime for `restat`. M0 always rewrites outputs (new mtime), like a real run.
 
 ### C5. `key0` tool identity
@@ -73,6 +89,42 @@ Under Ninja, argv[0] is always `/bin/sh`, so hashing it (plan 3.4) identifies no
 
 Records store absolute paths, so they only replay in the same checkout location. Plan 7's "fixed mount path vs. root rewriting" is still open; M0 does neither.
 
+### C7. Network: uncacheable on use, not on socket creation (contradicts plan 3.5)
+
+**Milestone:** M1. Plan 3.5 lists "network sockets" as an uncacheable trigger. Every JVM creates an `AF_INET6` socket at start-up to probe IPv6 support and never uses it, so that rule made every Java action uncacheable. The tracer now taints only network *use*:
+
+- `connect`, `bind`, or `sendto`/`sendmsg`/`sendmmsg` to an `AF_INET`/`AF_INET6` address;
+- any `listen()` (an unbound IP socket binds implicitly; families aren't tracked per fd, so AF_UNIX `listen` counts too);
+- socket ioctls in the `SIOC*` range (`0x89xx`), which reveal host interfaces without connecting;
+- creating an `AF_NETLINK` or `AF_PACKET` socket (unchanged).
+
+**Replay-divergence risk:** an action that learns host state from an IP socket some other way: `getsockopt`/`getsockname` on a never-connected socket, or `recv` on a socket inherited from outside the action (Ninja passes only stdio). `tests/m1/jvm-selftest.sh` checks the cases above.
+
+### C8. Scratch directories the action creates are not inputs
+
+**Milestone:** M1. Found on the AOSP libbase replay: sbox genrules, protoc, kotlinc and aconfig actions missed on every replay, because their records held "directory exists" for scratch dirs they create and delete themselves (`out/soong/.temp/sbox`, `proto0.tmp/com/google/..`, `kotlinc/srcJars/..`).
+
+- Reads spelled with `..` are resolved by the kernel at observation time and dropped if they land on something the action wrote (file, or `d/..` naming a written directory).
+- Existence, kind or absence of a directory the action later wrote *below*, or created itself with `mkdir`, is dropped: whatever its prior state, the action ends with it a directory, and replay creates it. Listings and content reads are kept. The `mkdir` case was found on AOSP 16 droid: zipsync extracts into an undeclared `aapt2/reszip/<name>.flata` dir that survives the clean, so all 163 `aapt2CompileZip` actions (and unzipAAR's `aar/values`) missed on replay.
+- A listing of a directory the action itself created is not an input (already true since M0). If a leftover file sits in such a dir at lookup, replay gives the clean-build result, not what rerunning in the dirty tree would give.
+
+- Files below a directory the action renamed into place are self-written (genrules `mv temp/absl my_include_dir/`, then sbox reads them). Renaming an *input* directory still taints the action (`InputDirMoved`).
+- "x was absent", where the action's first write to x replaced it whole (O_TRUNC/O_EXCL open, rename onto it, successful unlink), is dropped. Found on AOSP 16: rustc probes and then writes an undeclared `<out>.rlib.d.raw`, which survives a clean, so every Rust action missed on replay. Appending to x (O_APPEND without O_TRUNC) keeps the observation.
+
+**Replay-divergence risk:** an action that writes x differently depending on whether x existed before (without reading it), e.g. a "first run" marker; or one whose output depends on whether one of its output's ancestor directories already existed, without a listing or content read of it. A `mkdir` without `-p` that fails would fail the action, which isn't recorded.
+
+Not relaxed (AOSP 16 droid, about 50 rustc/clippy misses): a listing of a *search* directory (rustc `-L`) that another, unrelated edge writes into (`meta_lic` from licenseMetadataRule). Whether the sibling's file exists at lookup depends on Ninja's scheduling, so these miss at random. They stay misses: dropping names from a search-dir listing could hide a new candidate the tool would have picked.
+
+Not relaxed: the prior existence of a file the action deletes (`rm x` fails if `x` is absent, `rm -f x` doesn't, and the tracer can't tell them apart). A leftover `x.tmp` from an earlier write-if-changed run therefore causes a miss, not a wrong replay.
+
+### C9. Device existence and stat are not inputs
+
+**Milestone:** M1. mke2fs (via apexer) stats every block device in `/proc/mounts` (`/dev/loopN` for snaps, `/dev/fuse`) to check whether its target is mounted. Non-content observations under `/dev` are dropped; content reads and listings of `/dev` still make an action uncacheable.
+
+mke2fs also reads `/proc/swaps` (dropped: the target must not be an active swap device, and its Used column changes constantly) and `/sys/fs/ext4/features/lazy_itable_init` (verified as a host fact: it sets mke2fs's default and can change the image).
+
+**Replay-divergence risk:** a tool whose output depends on which device nodes exist or on swap state. None known in AOSP.
+
 ## Plan inconsistency found
 
 Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git integration at M5 and the shared cache (REAPI/Buildbarn) at M6. This repo assumes the table is right (REAPI = M6).
@@ -81,4 +133,5 @@ Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git
 
 - Buildbarn from day one vs. local store until M6. M0 uses the local store.
 - Fixed mount path vs. root rewriting (see C6).
-- ART/Java in M1 scope.
+
+Plan section 0/4 says ~200k actions; AOSP 15 `sdk_car_x86_64` droid is 131k (see [m1.md](m1.md)).

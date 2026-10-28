@@ -36,7 +36,7 @@ use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{fork, ForkResult, Pid};
 use rfs_store::hashcache::HashCache;
 use rfs_store::observe::{self, listing_digest};
-use rfs_store::{Observation, Read};
+use rfs_store::{FileKind, Observation, Read};
 use serde::Serialize;
 
 use mem::{read_cstr, resolve};
@@ -61,7 +61,9 @@ pub enum Exit {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaintKind {
-    /// AF_INET/AF_INET6/AF_NETLINK/AF_PACKET socket.
+    /// Network use: an AF_NETLINK/AF_PACKET socket, an IP connect, bind,
+    /// listen or addressed send, or a socket ioctl (SIOC*). Creating an IP
+    /// socket alone is not network use (the JVM probes IPv6 support at start).
     Network,
     /// Successful connect() on an AF_UNIX socket.
     UnixConnect,
@@ -119,7 +121,9 @@ struct SyscallInfo {
     data: [u64; 8],
 }
 
-fn syscall_info(pid: Pid) -> Result<SyscallInfo> {
+/// `None`: the tracee is no longer in a ptrace stop (a sibling thread's
+/// exit_group killed it); its exit is reported by a later waitpid.
+fn syscall_info(pid: Pid) -> Result<Option<SyscallInfo>> {
     let mut info = SyscallInfo::default();
     let r = unsafe {
         libc::ptrace(
@@ -130,9 +134,13 @@ fn syscall_info(pid: Pid) -> Result<SyscallInfo> {
         )
     };
     if r < 0 {
-        bail!("PTRACE_GET_SYSCALL_INFO({pid}): {}", std::io::Error::last_os_error());
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        bail!("PTRACE_GET_SYSCALL_INFO({pid}): {e}");
     }
-    Ok(info)
+    Ok(Some(info))
 }
 
 /// Decoded syscall, with paths resolved at entry (before the syscall can
@@ -197,6 +205,21 @@ struct Tracer<'a> {
     read_set: HashSet<Read>,
     written: Vec<PathBuf>,
     written_set: HashSet<PathBuf>,
+    /// The same paths with the parent directory resolved (symlinks and `..`),
+    /// so a read spelled differently still matches (sbox runs copied tools
+    /// that load `bin/../lib64/libc++.so`).
+    written_real: HashSet<PathBuf>,
+    /// For reads spelled with `..`: the path the kernel resolved, taken while
+    /// it existed (scratch dirs are often gone by the time the action exits).
+    read_real: HashMap<usize, PathBuf>,
+    /// Paths whose first write by the action replaced them whole (O_TRUNC
+    /// or O_EXCL open, rename onto, unlink), so their earlier absence
+    /// can't have shaped the result.
+    replaced: HashSet<PathBuf>,
+    /// Rename destinations that were directories.
+    renamed_dirs: HashSet<PathBuf>,
+    /// Directories the action created with mkdir.
+    made_dirs: HashSet<PathBuf>,
     taints: Vec<Taint>,
     taint_set: HashSet<Taint>,
     /// getdents in progress: (tid, fd) -> (dir, names seen so far).
@@ -225,10 +248,25 @@ impl<'a> Tracer<'a> {
 
     fn was_written(&self, p: &Path) -> bool {
         self.written_set.contains(p)
+            || (has_dotdot(p) && real_parent(p).is_some_and(|r| self.written_real.contains(&r)))
+            // Below a directory the action renamed into place (genrules'
+            // `mv temp/absl my_include_dir/`): the entries came with it. A
+            // renamed *input* directory already taints the action.
+            || p.ancestors().skip(1).any(|a| self.renamed_dirs.contains(a))
+    }
+
+    /// Call before `write` for a whole replacement of `p`.
+    fn replace(&mut self, p: &Path) {
+        if !self.written_set.contains(p) {
+            self.replaced.insert(p.to_path_buf());
+        }
     }
 
     fn write(&mut self, p: PathBuf) {
         if self.written_set.insert(p.clone()) {
+            if let Some(r) = real_parent(&p) {
+                self.written_real.insert(r);
+            }
             self.written.push(p);
         }
     }
@@ -239,6 +277,15 @@ impl<'a> Tracer<'a> {
         if self.was_written(path) {
             return;
         }
+        // `d/..` names a directory, not an entry of its parent: resolve it
+        // whole (proto0.tmp/com/google/.. after mkdir -p of the scratch tree).
+        let real = has_dotdot(path).then(|| std::fs::canonicalize(path).ok()).flatten();
+        if real
+            .as_ref()
+            .is_some_and(|r| self.written_set.contains(r) || self.written_real.contains(r))
+        {
+            return;
+        }
         match r {
             Ok(obs) => {
                 let rd = Read {
@@ -247,6 +294,9 @@ impl<'a> Tracer<'a> {
                     obs,
                 };
                 if self.read_set.insert(rd.clone()) {
+                    if let Some(r) = real {
+                        self.read_real.insert(self.reads.len(), r);
+                    }
                     self.reads.push(rd);
                 }
             }
@@ -412,14 +462,68 @@ impl<'a> Tracer<'a> {
             }),
             SYS_socket => {
                 let dom = a[0] as i32;
-                if [AF_INET, AF_INET6, AF_NETLINK, AF_PACKET].contains(&dom) {
+                if [AF_NETLINK, AF_PACKET].contains(&dom) {
                     self.taint(TaintKind::Network, format!("socket domain {dom}"));
                 }
                 Some(Op::Done)
             }
-            SYS_connect => Some(Op::Connect {
-                family: mem::read_u16(tid, a[1]).unwrap_or(0),
-            }),
+            SYS_connect => {
+                let family = mem::read_u16(tid, a[1]).unwrap_or(0);
+                // Tainted at entry: a refused connection is information too.
+                if is_ip(family) {
+                    self.taint(TaintKind::Network, format!("connect family {family}"));
+                }
+                Some(Op::Connect { family })
+            }
+            SYS_bind => {
+                let family = mem::read_u16(tid, a[1]).unwrap_or(0);
+                if is_ip(family) {
+                    self.taint(TaintKind::Network, format!("bind family {family}"));
+                }
+                Some(Op::Done)
+            }
+            // listen() on an unbound IP socket binds it implicitly. We don't
+            // track socket families per fd, so any listen() counts.
+            SYS_listen => {
+                self.taint(TaintKind::Network, "listen");
+                Some(Op::Done)
+            }
+            SYS_sendto => {
+                let family = if a[4] != 0 {
+                    mem::read_u16(tid, a[4]).unwrap_or(0)
+                } else {
+                    0
+                };
+                if is_ip(family) {
+                    self.taint(TaintKind::Network, format!("sendto family {family}"));
+                }
+                Some(Op::Done)
+            }
+            SYS_sendmsg | SYS_sendmmsg => {
+                // msghdr.msg_name is the first field; mmsghdr is 64 bytes.
+                let n = if nr == SYS_sendmsg {
+                    1
+                } else {
+                    (a[2] as usize).min(1024)
+                };
+                let addressed_ip = (0..n).any(|i| {
+                    mem::read_u64(tid, a[1] + 64 * i as u64)
+                        .filter(|&name| name != 0)
+                        .and_then(|name| mem::read_u16(tid, name))
+                        .is_some_and(is_ip)
+                });
+                if addressed_ip {
+                    self.taint(TaintKind::Network, format!("syscall {nr} to an IP address"));
+                }
+                Some(Op::Done)
+            }
+            // SIOCGIFCONF and friends reveal host interfaces without connecting.
+            SYS_ioctl => {
+                if (0x8900..=0x89ff).contains(&a[1]) {
+                    self.taint(TaintKind::Network, format!("socket ioctl {:#x}", a[1]));
+                }
+                Some(Op::Done)
+            }
             SYS_getrandom => {
                 self.taint(TaintKind::Randomness, "getrandom");
                 Some(Op::Done)
@@ -484,6 +588,9 @@ impl<'a> Tracer<'a> {
                 if ok {
                     self.listings.remove(&(tid, rval as i32));
                     if writes {
+                        if f & (O_TRUNC | O_EXCL) != 0 {
+                            self.replace(&path);
+                        }
                         self.write(path);
                     } else if f & (O_DIRECTORY | O_PATH) != 0 {
                         self.observe_kind(&path, follow);
@@ -528,6 +635,9 @@ impl<'a> Tracer<'a> {
             }
             Op::Create { path } => {
                 if ok {
+                    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                        self.made_dirs.insert(path.clone());
+                    }
                     self.write(path);
                 } else if err == Some(EEXIST) {
                     self.observe_kind(&path, false);
@@ -539,13 +649,21 @@ impl<'a> Tracer<'a> {
             }
             Op::Remove { path } => {
                 if ok {
+                    self.replace(&path);
                     self.write(path);
                 }
             }
             Op::Rename { from, to, .. } => {
                 if ok {
+                    self.replace(&to);
                     self.write(from);
                     self.write(to.clone());
+                    if std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_dir()) {
+                        if let Ok(r) = std::fs::canonicalize(&to) {
+                            self.renamed_dirs.insert(r);
+                        }
+                        self.renamed_dirs.insert(to.clone());
+                    }
                     self.renamed_to.push(to);
                 }
             }
@@ -585,15 +703,68 @@ impl<'a> Tracer<'a> {
             let r = observe::observe_dir(&dir, &|p| written.contains(p));
             self.observe(&dir, true, r);
         }
+        // "Directory D exists / is absent", where the action wrote below D
+        // or created D itself: whatever D's prior state, the action ends with
+        // D a directory, and replay creates it. Dropping these keeps scratch
+        // roots (sbox's out/soong/.temp/sbox, `mkdir -p` of an output dir)
+        // and undeclared scratch dirs that survive a clean (zipsync's
+        // aapt2/reszip/<name>.flata) out of the key. A different listing of
+        // D is still a miss.
+        let mut ancestors: HashSet<&Path> = self.made_dirs.iter().map(PathBuf::as_path).collect();
+        for w in self.written_set.iter().chain(self.written_real.iter()) {
+            ancestors.extend(w.ancestors().skip(1));
+        }
+        let reads: Vec<Read> = self
+            .reads
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| {
+                let dir_state = matches!(
+                    r.obs,
+                    Observation::Absent
+                        | Observation::Kind { kind: FileKind::Dir }
+                        | Observation::Stat {
+                            kind: FileKind::Dir,
+                            ..
+                        }
+                );
+                let key = self.read_real.get(i).map(PathBuf::as_path).unwrap_or(&r.path);
+                // "x was absent", where the action then created x whole
+                // (rustc's undeclared `.d.raw`): had x existed, it would
+                // have been replaced the same way. Existence, stat and
+                // content of x stay in the record (`rm x` vs `rm -f x`).
+                let absent_then_created = r.obs == Observation::Absent && self.replaced.contains(&r.path);
+                !(dir_state && ancestors.contains(key)) && !absent_then_created
+            })
+            .map(|(_, r)| r.clone())
+            .collect();
         Trace {
             exit,
-            reads: self.reads,
+            reads,
             written: self.written,
             taints: self.taints,
             renamed_to: self.renamed_to,
             pids: self.pids,
         }
     }
+}
+
+fn has_dotdot(p: &Path) -> bool {
+    p.components().any(|c| c == std::path::Component::ParentDir)
+}
+
+/// `p` with its parent directory resolved by the kernel (the last component
+/// itself is kept, so a written symlink stays distinct from its target).
+fn real_parent(p: &Path) -> Option<PathBuf> {
+    let name = p.file_name()?;
+    if name == ".." {
+        return None;
+    }
+    Some(std::fs::canonicalize(p.parent()?).ok()?.join(name))
+}
+
+fn is_ip(family: u16) -> bool {
+    family == libc::AF_INET as u16 || family == libc::AF_INET6 as u16
 }
 
 fn cstring(s: &std::ffi::OsStr) -> Result<CString> {
@@ -668,6 +839,11 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         read_set: HashSet::new(),
         written: Vec::new(),
         written_set: HashSet::new(),
+        written_real: HashSet::new(),
+        read_real: HashMap::new(),
+        replaced: HashSet::new(),
+        renamed_dirs: HashSet::new(),
+        made_dirs: HashSet::new(),
         taints: Vec::new(),
         taint_set: HashSet::new(),
         listings: HashMap::new(),
@@ -694,6 +870,30 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         };
     };
 
+    let r = trace_loop(&mut t, child, &mut exit, resume);
+    if let Err(e) = r {
+        // Don't leave tracees stopped: nobody would reap them, and whoever
+        // holds their pipes (rfs-exec's tee threads) would wait forever.
+        for pid in t.procs.keys() {
+            let _ = nix::sys::signal::kill(*pid, Signal::SIGKILL);
+        }
+        let _ = nix::sys::signal::kill(child, Signal::SIGKILL);
+        while !matches!(
+            waitpid(None, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD)),
+            Err(nix::errno::Errno::ECHILD)
+        ) {}
+        return Err(e);
+    }
+    let exit = exit.context("root process exit status never seen")?;
+    Ok(t.finish(exit))
+}
+
+fn trace_loop(
+    t: &mut Tracer,
+    child: Pid,
+    exit: &mut Option<Exit>,
+    resume: impl Fn(&Tracer, Pid, Option<Signal>),
+) -> Result<()> {
     loop {
         let status = match waitpid(None, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD)) {
             Ok(s) => s,
@@ -703,48 +903,57 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         };
         match status {
             WaitStatus::PtraceEvent(pid, _, ev) if ev == Event::PTRACE_EVENT_SECCOMP as i32 => {
-                let info = syscall_info(pid)?;
+                let Some(info) = syscall_info(pid)? else { continue };
                 if info.op != OP_SECCOMP {
-                    bail!("expected seccomp stop for {pid}, got op {}", info.op);
+                    // Not seen in practice; don't guess what it did.
+                    t.taint(
+                        TaintKind::Unobservable,
+                        format!("seccomp stop of {pid} reported op {}", info.op),
+                    );
+                    resume(t, pid, None);
+                    continue;
                 }
                 let op = t.on_entry(pid, &info);
                 if !matches!(op, Op::Done) {
                     t.procs.entry(pid).or_default().pending = Some(op);
                 }
-                resume(&t, pid, None);
+                resume(t, pid, None);
             }
             WaitStatus::PtraceSyscall(pid) => {
-                let info = syscall_info(pid)?;
+                let Some(info) = syscall_info(pid)? else { continue };
                 let op = t.procs.get_mut(&pid).and_then(|p| p.pending.take());
                 if let (OP_EXIT, Some(op)) = (info.op, op) {
                     t.on_exit(pid, op, info.data[0] as i64);
                 }
-                resume(&t, pid, None);
+                resume(t, pid, None);
             }
             WaitStatus::PtraceEvent(pid, _, ev)
                 if ev == Event::PTRACE_EVENT_FORK as i32
                     || ev == Event::PTRACE_EVENT_VFORK as i32
                     || ev == Event::PTRACE_EVENT_CLONE as i32 =>
             {
-                let new = Pid::from_raw(ptrace::getevent(pid)? as i32);
+                // ESRCH: killed in the stop; the new child is reported on its own.
+                let Ok(new) = ptrace::getevent(pid) else { continue };
+                let new = Pid::from_raw(new as i32);
                 t.pids.insert(new.as_raw());
                 t.procs.entry(new).or_insert(Proc {
                     pending: None,
                     fresh: true,
                 });
-                resume(&t, pid, None);
+                resume(t, pid, None);
             }
             WaitStatus::PtraceEvent(pid, _, ev) if ev == Event::PTRACE_EVENT_EXEC as i32 => {
                 // A non-leader thread that execs takes over the leader's pid.
-                let former = Pid::from_raw(ptrace::getevent(pid)? as i32);
+                let Ok(former) = ptrace::getevent(pid) else { continue };
+                let former = Pid::from_raw(former as i32);
                 if former != pid {
                     if let Some(p) = t.procs.remove(&former) {
                         t.procs.insert(pid, p);
                     }
                 }
-                resume(&t, pid, None);
+                resume(t, pid, None);
             }
-            WaitStatus::PtraceEvent(pid, _, _) => resume(&t, pid, None),
+            WaitStatus::PtraceEvent(pid, _, _) => resume(t, pid, None),
             WaitStatus::Stopped(pid, sig) => {
                 let known = t.procs.get(&pid).map(|p| p.fresh);
                 match (known, sig) {
@@ -753,30 +962,29 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
                     (None, Signal::SIGSTOP) => {
                         t.pids.insert(pid.as_raw());
                         t.procs.insert(pid, Proc::default());
-                        resume(&t, pid, None);
+                        resume(t, pid, None);
                     }
                     (Some(true), Signal::SIGSTOP) => {
                         t.procs.get_mut(&pid).unwrap().fresh = false;
-                        resume(&t, pid, None);
+                        resume(t, pid, None);
                     }
-                    _ => resume(&t, pid, Some(sig)),
+                    _ => resume(t, pid, Some(sig)),
                 }
             }
             WaitStatus::Exited(pid, code) => {
                 t.procs.remove(&pid);
                 if pid == child {
-                    exit = Some(Exit::Code(code));
+                    *exit = Some(Exit::Code(code));
                 }
             }
             WaitStatus::Signaled(pid, sig, _) => {
                 t.procs.remove(&pid);
                 if pid == child {
-                    exit = Some(Exit::Signal(sig as i32));
+                    *exit = Some(Exit::Signal(sig as i32));
                 }
             }
             _ => {}
         }
     }
-    let exit = exit.context("root process exit status never seen")?;
-    Ok(t.finish(exit))
+    Ok(())
 }

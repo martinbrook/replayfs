@@ -104,7 +104,7 @@ nj() { (cd "$DIR" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
 # every clean. Replay risk: none, a real build doesn't rebuild them either.
 keep_noinput() {
   nj -n -t clean "$MODULE" | sed -n 's/^Remove //p' > "$S/clean.list"
-  (cd "$DIR" && xargs -r -a "$S/clean.list" env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" -t query) \
+  (cd "$DIR" && xargs -r -s $(($(getconf ARG_MAX) - 65536)) -a "$S/clean.list" env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" -t query) \
     | $PYLOG noinput | sort -u > "$S/keep.list"
   [ -s "$S/keep.list" ] && tar -C "$DIR" -cf "$S/keep.tar" -T "$S/keep.list"
   echo "   kept $(wc -l < "$S/keep.list") no-input outputs across cleans ($S/keep.list)"

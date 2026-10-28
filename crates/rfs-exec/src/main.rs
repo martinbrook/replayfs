@@ -48,7 +48,13 @@ use serde_json::json;
 /// Environment passed to actions. Everything else is removed, which is how M0
 /// enforces plan 3.5's "env vars outside the allowlist" rule: ptrace cannot
 /// see getenv(), so the action simply never gets them.
-pub const DEFAULT_ENV_ALLOW: &str = "PATH,LANG,LC_ALL,LC_CTYPE,LC_MESSAGES,LC_COLLATE,TZ,TMPDIR,SOURCE_DATE_EPOCH";
+/// The AOSP part is what soong_ui passes to Ninja (build/soong/ui/build/ninja.go)
+/// minus per-user, per-machine and metrics variables (HOME, USER, PWD,
+/// CCACHE_*, ASAN_*, TOOLCHAIN_RUSAGE_OUTPUT, SOONG_METRICS_*, CIPD_PROXY_URL).
+pub const DEFAULT_ENV_ALLOW: &str = "PATH,OUT_DIR,JAVA_HOME,LANG,LC_ALL,LC_CTYPE,LC_MESSAGES,LC_COLLATE,TZ,TMPDIR,\
+     SOURCE_DATE_EPOCH,TARGET_PRODUCT,TARGET_BUILD_VARIANT,TARGET_BUILD_APPS,PYTHONDONTWRITEBYTECODE,\
+     EMMA_INSTRUMENT_FRAMEWORK,BUILD_BROKEN_INCORRECT_PARTITION_IMAGES,SOONG_USE_PARTIAL_COMPILE,\
+     RUST_BACKTRACE,RUST_LOG";
 pub const DEFAULT_HOST_PREFIXES: &str = "/usr:/lib:/lib32:/lib64:/libx32:/bin:/sbin:/etc:/opt";
 
 #[derive(Debug, Default)]
@@ -295,13 +301,18 @@ impl Ctx {
         let mut stack: Vec<PathBuf> = trace
             .renamed_to
             .iter()
-            .filter(|p| paths.contains(*p) && p.is_dir())
+            // Not is_dir(): `ln -sf /sys/kernel/debug d` renames a symlink
+            // into place, and its target is not part of the output.
+            .filter(|p| paths.contains(*p) && p.symlink_metadata().is_ok_and(|m| m.is_dir()))
             .cloned()
             .collect();
         while let Some(d) = stack.pop() {
-            for e in fs::read_dir(&d)? {
+            for e in fs::read_dir(&d).with_context(|| format!("listing {}", d.display()))? {
                 let p = e?.path();
-                if p.symlink_metadata()?.is_dir() {
+                if p.symlink_metadata()
+                    .with_context(|| format!("capturing {}", p.display()))?
+                    .is_dir()
+                {
                     stack.push(p.clone());
                 }
                 paths.insert(p);
@@ -313,11 +324,15 @@ impl Ctx {
                 Err(e) if rfs_store::observe::is_absent(&e) => Output::Deleted,
                 Err(e) => return Err(e).with_context(|| format!("capturing {}", path.display())),
                 Ok(m) if m.file_type().is_symlink() => Output::Symlink {
-                    target: fs::read_link(&path)?,
+                    target: fs::read_link(&path).with_context(|| format!("capturing {}", path.display()))?,
                 },
                 Ok(m) if m.is_dir() => Output::Dir,
                 Ok(m) if m.is_file() => Output::File {
-                    blob: self.store.cas.put_file(&path)?,
+                    blob: self
+                        .store
+                        .cas
+                        .put_file(&path)
+                        .with_context(|| format!("capturing {}", path.display()))?,
                     exec: m.permissions().mode() & 0o111 != 0,
                 },
                 Ok(_) => {
@@ -352,6 +367,16 @@ impl Ctx {
                 all
             })
         };
+        // Declared outputs that don't exist yet. If the action leaves one of
+        // them unwritten, a clean build lacks it too, so the record can say
+        // "absent" (decisions C4).
+        let pre_absent: BTreeSet<PathBuf> = self
+            .policy
+            .declared_outputs
+            .iter()
+            .filter(|o| fs::symlink_metadata(o).is_err_and(|e| rfs_store::observe::is_absent(&e)))
+            .cloned()
+            .collect();
         let t_out = tee(out_r, false);
         let t_err = tee(err_r, true);
 
@@ -398,21 +423,52 @@ impl Ctx {
                 Class::Uncacheable(why) => uncacheable.push(why),
             }
         }
-        let writes = self.capture_writes(&trace, &mut uncacheable)?;
+        // The action has already run; failing to capture an output (e.g. a
+        // file it left unreadable) must not fail the build, only the record.
+        let mut writes = self.capture_writes(&trace, &mut uncacheable).unwrap_or_else(|e| {
+            uncacheable.push(format!("could not capture outputs: {e:#}"));
+            Vec::new()
+        });
         for o in &self.policy.declared_outputs {
-            if !writes
-                .iter()
-                .any(|w| &normalize(&w.path) == o && w.out != Output::Deleted)
-            {
-                // A record that doesn't produce a declared output would leave
-                // a clean build without it on replay (e.g. restat-style rules
-                // that skip writing an unchanged output).
-                uncacheable.push(format!("declared output not written: {}", o.display()));
+            let state = writes.iter().find(|w| &normalize(&w.path) == o).map(|w| &w.out);
+            match state {
+                Some(out) if *out != Output::Deleted => {}
+                // Absent before and after: replay leaves it absent, exactly
+                // like a clean run (javac's anno.srcjar without processors).
+                _ if pre_absent.contains(o) && fs::symlink_metadata(o).is_err() => {
+                    if state.is_none() {
+                        writes.push(Write {
+                            path: o.clone(),
+                            out: Output::Deleted,
+                        });
+                    }
+                }
+                // Existed and was left alone after the action compared it
+                // (`cmp -s new old || mv`, symbols_map -write_if_changed):
+                // the content read is in the record, so a hit needs the same
+                // old content, and the output is that content.
+                None if !pre_absent.contains(o)
+                    && fs::symlink_metadata(o).is_ok_and(|m| m.is_file())
+                    && reads
+                        .iter()
+                        .any(|r| &normalize(&r.path) == o && matches!(r.obs, rfs_store::Observation::File { .. })) =>
+                {
+                    writes.push(Write {
+                        path: o.clone(),
+                        out: Output::File {
+                            blob: self.store.cas.put_file(o)?,
+                            exec: fs::metadata(o)?.permissions().mode() & 0o111 != 0,
+                        },
+                    });
+                }
+                // Existed and was left alone without being read: a replay in
+                // a clean build would lack it.
+                _ => uncacheable.push(format!("declared output not written: {}", o.display())),
             }
         }
         uncacheable.sort();
         uncacheable.dedup();
-        uncacheable.truncate(20);
+        uncacheable.truncate(50);
 
         let extra = json!({
             "mismatch": mismatch,

@@ -49,7 +49,69 @@ const VOLATILE_HOST_FACTS: &[&str] = &[
 /// Pseudo-files outside the host allowlist prefixes that are constant per host
 /// and read by nearly every process (glibc malloc reads the THP size).
 /// Recorded and verified like host reads, so a host where they differ misses.
-const HOST_PSEUDO_FILES: &[&str] = &["/sys/kernel/mm/transparent_hugepage/hpage_pmd_size"];
+const HOST_PSEUDO_FILES: &[&str] = &[
+    "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size",
+    // The JVM sizes its heap pages from these.
+    "/sys/kernel/mm/transparent_hugepage/enabled",
+    "/sys/kernel/mm/transparent_hugepage/shmem_enabled",
+    "/sys/kernel/mm/hugepages",
+    // mke2fs (apexer) picks its lazy_itable_init default from this, which
+    // can change the image it writes, so it is verified, not dropped.
+    "/sys/fs/ext4/features/lazy_itable_init",
+];
+
+/// Prefixes of the same kind: CPU topology, cache sizes and microcode
+/// version (the JVM reads `cpu0/microcode/version`). Volatile entries under
+/// here (cpufreq) would make lookups miss, not replay wrongly.
+const HOST_PSEUDO_PREFIXES: &[&str] = &["/sys/devices/system/cpu"];
+
+/// Container resource limits (cgroup v1 and v2). The JVM, Go and others read
+/// them to size heaps and thread pools, and some (`memory.usage_in_bytes`)
+/// change on every read, so they are dropped, not verified.
+/// Replay-divergence risk: an action whose *output* depends on the memory or
+/// CPU limit. No AOSP tool is known to do that; one that does is already
+/// non-reproducible across machines in a clean build.
+const RESOURCE_LIMITS: &[&str] = &["/sys/fs/cgroup", "/proc/cgroups"];
+
+/// The JVM's IPv6 probe at start-up reads the interface list (with the
+/// socket(AF_INET6) of decisions C7). Dropped, not verified: temporary IPv6
+/// addresses rotate, which would make every Java action miss.
+/// Replay-divergence risk: a tool whose output embeds host IPv6 addresses
+/// replays stale ones; such an output is not reproducible in a clean build
+/// either.
+const NET_PROBES: &[&str] = &["/proc/net/if_inet6", "/proc/self/net/if_inet6"];
+
+/// mke2fs checks its target isn't an active swap device. The "Used" column
+/// changes constantly, so it can't be verified. Replay-divergence risk: none
+/// for image files, which are never swap devices; writing to an active swap
+/// device would fail the action, not change its output.
+const SWAP_PROBES: &[&str] = &["/proc/swaps"];
+
+/// HotSpot's perf-data directory (`/tmp/hsperfdata_<user>`, always /tmp, not
+/// $TMPDIR). Every JVM lists it to clean up files of dead JVMs and maps its own
+/// `<pid>` file there for jstat. Concurrent JVMs change the listing, so it is
+/// dropped. Replay-divergence risk: none known; the files hold monitoring
+/// counters that nothing in a build reads.
+fn is_hsperfdata(p: &Path) -> bool {
+    p.strip_prefix("/tmp")
+        .ok()
+        .and_then(|r| r.components().next())
+        .and_then(|c| c.as_os_str().to_str())
+        .is_some_and(|n| n.starts_with("hsperfdata_"))
+}
+
+/// Lock files of JVM libraries that extract a native library to the temp dir
+/// under a random name (`jansi-<ver>-<uuid>-libjansi.so.lck`, used by
+/// kotlinc; `sqlite-<ver>-<uuid>-libsqlitejdbc.so.lck`). At startup each JVM
+/// scans the temp dir and deletes extracted libraries whose `.lck` is gone,
+/// so it probes other processes' lock files. Replay-divergence risk: none
+/// known; every JVM extracts its own copy from its jar (a read that stays
+/// in the record) and never loads another process's.
+fn is_jvm_native_lock(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| (n.starts_with("jansi-") || n.starts_with("sqlite-")) && n.ends_with(".lck"))
+}
 
 const HARMLESS_DEVICES: &[&str] = &[
     "/dev/null",
@@ -112,7 +174,12 @@ impl Policy {
                 Class::Uncacheable(format!("reads another process's /proc entry: {s}"))
             });
         }
-        if VOLATILE_HOST_FACTS.contains(&s.as_ref()) {
+        if VOLATILE_HOST_FACTS.contains(&s.as_ref())
+            || RESOURCE_LIMITS.iter().any(|r| p.starts_with(r))
+            || NET_PROBES.iter().chain(SWAP_PROBES).any(|r| p == Path::new(r))
+            || is_hsperfdata(p)
+            || (is_jvm_native_lock(p) && p.parent().is_some_and(|d| self.tmp_dirs.iter().any(|t| t == d)))
+        {
             return Some(Class::Drop);
         }
         None
@@ -142,8 +209,18 @@ impl Policy {
         if in_tmp {
             return Class::Uncacheable(format!("reads temp file it did not create: {}", p.display()));
         }
-        if HOST_PSEUDO_FILES.contains(&p.to_string_lossy().as_ref()) {
+        if HOST_PSEUDO_FILES.contains(&p.to_string_lossy().as_ref())
+            || HOST_PSEUDO_PREFIXES.iter().any(|h| p.starts_with(h))
+        {
             return Class::Host;
+        }
+        // mke2fs (apexer) stats every block device listed in /proc/mounts
+        // to see whether its target is mounted: existence and stat of
+        // devices are dropped. Replay-divergence risk: a tool whose output
+        // depends on which devices exist; content reads of devices still
+        // make the action uncacheable.
+        if p.starts_with("/dev") && !matches!(obs, Observation::File { .. } | Observation::Dir { .. }) {
+            return Class::Drop;
         }
         if p.starts_with("/proc") || p.starts_with("/sys") || p.starts_with("/dev") {
             return Class::Uncacheable(format!("reads {}", p.display()));
@@ -204,7 +281,37 @@ mod tests {
             r("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", &file),
             Class::Host
         );
-        assert!(matches!(r("/sys/fs/cgroup/memory.max", &file), Class::Uncacheable(_)));
+        assert_eq!(r("/sys/fs/cgroup/user.slice/memory.max", &file), Class::Drop);
+        assert_eq!(r("/proc/cgroups", &file), Class::Drop);
+        assert_eq!(r("/proc/net/if_inet6", &file), Class::Drop);
+        assert_eq!(r("/proc/swaps", &file), Class::Drop);
+        assert_eq!(r("/sys/fs/ext4/features/lazy_itable_init", &file), Class::Host);
+        let dev_stat = Observation::Stat {
+            kind: rfs_store::FileKind::Other,
+            size: None,
+            exec: false,
+        };
+        assert_eq!(r("/dev/loop3", &dev_stat), Class::Drop);
+        assert!(matches!(r("/dev/loop3", &file), Class::Uncacheable(_)));
+        assert!(matches!(r("/proc/net/tcp", &file), Class::Uncacheable(_)));
+        assert_eq!(
+            r("/sys/devices/system/cpu/cpu0/microcode/version", &Observation::Absent),
+            Class::Host
+        );
+        assert!(matches!(r("/sys/devices/pci0000:00/x", &file), Class::Uncacheable(_)));
+        assert_eq!(r("/tmp/hsperfdata_u", &file), Class::Drop);
+        assert_eq!(r("/tmp/hsperfdata_u/123", &Observation::Absent), Class::Drop);
+        assert_eq!(p.classify_write(Path::new("/tmp/hsperfdata_u/123"), &pids), Class::Drop);
+        assert_eq!(r("/tmp/jansi-2.4.0-0a1b-libjansi.so.lck", &file), Class::Drop);
+        assert_eq!(
+            r("/tmp/sqlite-3.28.0-0a1b-libsqlitejdbc.so.lck", &dev_stat),
+            Class::Drop
+        );
+        assert!(matches!(
+            r("/tmp/jansi-2.4.0-0a1b-libjansi.so", &file),
+            Class::Uncacheable(_)
+        ));
+        assert!(matches!(r("/tmp/d/jansi-x.lck", &file), Class::Uncacheable(_)));
         assert_eq!(r("/proc/42/maps", &file), Class::Drop);
         assert!(matches!(r("/proc/7/maps", &file), Class::Uncacheable(_)));
         assert!(matches!(r("/tmp/x", &file), Class::Uncacheable(_)));
