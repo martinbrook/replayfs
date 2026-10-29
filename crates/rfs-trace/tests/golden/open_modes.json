@@ -1,0 +1,62 @@
+{
+  "exit": {
+    "code": 0
+  },
+  "reads": [
+    {
+      "follow": true,
+      "obs": {
+        "exec": false,
+        "kind": "file",
+        "size": 6,
+        "t": "stat"
+      },
+      "path": "$T/x"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "0c234bcb2d1b8071eb913c9d932c84aadd6f52010ad52a4ecfc98e9614445848",
+        "t": "file"
+      },
+      "path": "$T/rw"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "a9cc9a632386985a99c73c4c75981fb8b29caaed5bc1046b47f40b57d2d8f8c0",
+        "t": "file"
+      },
+      "path": "$T/r"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "bb40d03bdc8f231fe4ac6d1fb960e626fe73b3c627bbc83d48f819fc4265360f",
+        "t": "file"
+      },
+      "path": "$T/x"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "t": "absent"
+      },
+      "path": "$T/missing"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "t": "absent"
+      },
+      "path": "$T/r/sub"
+    }
+  ],
+  "renamed_to": [],
+  "taints": [],
+  "written": [
+    "$T/rw",
+    "$T/t",
+    "$T/new"
+  ]
+}

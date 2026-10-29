@@ -1,0 +1,32 @@
+{
+  "exit": {
+    "code": 0
+  },
+  "reads": [
+    {
+      "follow": true,
+      "obs": {
+        "hash": "e9c0ba08015769a0c4354594b96ce0dfbf27c9eb534a2f8378508985f732ff6d",
+        "t": "file"
+      },
+      "path": "$T/in.txt"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "e9c0ba08015769a0c4354594b96ce0dfbf27c9eb534a2f8378508985f732ff6d",
+        "t": "file"
+      },
+      "path": "$T/lib64/../in.txt"
+    }
+  ],
+  "renamed_to": [],
+  "taints": [],
+  "written": [
+    "$T/scratch",
+    "$T/scratch/bin",
+    "$T/scratch/bin/tool",
+    "$T/tmp.o",
+    "$T/gen.d"
+  ]
+}

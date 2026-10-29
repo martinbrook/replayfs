@@ -1,0 +1,44 @@
+{
+  "exit": {
+    "code": 0
+  },
+  "reads": [
+    {
+      "follow": true,
+      "obs": {
+        "hash": "4d067153ac729a4a7e8220c97935ffba67487860d58298ceeb23864369867d9f",
+        "t": "file"
+      },
+      "path": "$T/t0"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "813e9b729141e7f385afa0a2d0df3e6c3789e427ffe4aeef566a565bc8f2fe3d",
+        "t": "file"
+      },
+      "path": "$T/t2"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "d63bd9a826af91c1fea371965a64e11ee20f13e46b5f52c59901136605b3a487",
+        "t": "file"
+      },
+      "path": "$T/t1"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "ea7aa1fc9efdbe106dbb70369a75e9671fa29d52bd55536711bf197477b8f021",
+        "t": "file"
+      },
+      "path": "$T/c"
+    }
+  ],
+  "renamed_to": [],
+  "taints": [],
+  "written": [
+    "$T/child.out"
+  ]
+}
