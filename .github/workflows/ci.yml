@@ -14,3 +14,7 @@ jobs:
       - run: cargo test --release
       - run: scripts/build-ninja.sh
       - run: tests/m0/exit-test.sh
+      # M2: the eBPF backend must agree with ptrace (whole traces, and in
+      # dual mode on the same execution). Loading BPF needs root.
+      - run: sudo -E env "PATH=$PATH" RFS_TRACER=ebpf cargo test --release -p rfs-trace
+      - run: sudo -E env "PATH=$PATH" RFS_TRACER=dual cargo test --release -p rfs-trace
