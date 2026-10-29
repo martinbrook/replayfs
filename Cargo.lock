@@ -556,6 +556,7 @@ dependencies = [
  "anyhow",
  "libc",
  "nix",
+ "rfs-ebpf",
  "rfs-store",
  "serde",
  "serde_json",

@@ -9,6 +9,7 @@ fn main() -> anyhow::Result<()> {
     env_logger::init();
     let classes: Vec<(i64, Class)> = [
         libc::SYS_openat,
+        libc::SYS_open,
         libc::SYS_newfstatat,
         libc::SYS_statx,
         libc::SYS_execve,

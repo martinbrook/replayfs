@@ -139,6 +139,10 @@ struct filename {
 	const char *name;
 };
 
+struct linux_binprm {
+	const char *filename;
+};
+
 #pragma clang attribute pop
 
 #endif

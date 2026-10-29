@@ -22,6 +22,7 @@
 //! | `RFS_ENV_ALLOW`     | `,`-separated env vars passed to actions (see [`DEFAULT_ENV_ALLOW`]) |
 //! | `RFS_HOST_PREFIXES` | `:`-separated host allowlist (see [`DEFAULT_HOST_PREFIXES`]) |
 //! | `RFS_VERBOSE=1`     | print one line per action to stderr |
+//! | `RFS_TRACER`        | `ptrace` (default) or `ebpf` (M2; needs CAP_BPF + CAP_PERFMON) |
 //!
 //! Every decision is appended to `<store>/log/exec.jsonl`.
 
@@ -387,7 +388,7 @@ impl Ctx {
             stdout: Some(out_w.as_raw_fd()),
             stderr: Some(err_w.as_raw_fd()),
         };
-        let traced = rfs_trace::trace(&cmd, &self.store.hashes);
+        let traced = rfs_trace::Backend::from_env().and_then(|b| rfs_trace::trace_with(b, &cmd, &self.store.hashes));
         drop(out_w);
         drop(err_w);
         let stdout = t_out.join().unwrap_or_default();

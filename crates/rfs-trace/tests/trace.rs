@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use rfs_store::hashcache::HashCache;
 use rfs_store::{Digest, Observation};
-use rfs_trace::{trace, Command, Exit, Trace};
+use rfs_trace::{trace_with, Backend, Command, Exit, Trace};
 
 fn run(dir: &Path, script: &str) -> Trace {
     let cmd = Command {
@@ -13,7 +13,7 @@ fn run(dir: &Path, script: &str) -> Trace {
         stdout: None,
         stderr: None,
     };
-    trace(&cmd, &HashCache::disabled()).unwrap()
+    trace_with(Backend::from_env().unwrap(), &cmd, &HashCache::disabled()).unwrap()
 }
 
 fn obs(t: &Trace, p: &Path) -> Vec<Observation> {
@@ -85,7 +85,7 @@ fn path_search_misses_are_negative_lookups() {
     // `true` is a builtin in dash; use an external program instead.
     let mut cmd = cmd;
     cmd.argv[2] = "env > /dev/null".into();
-    let t = trace(&cmd, &HashCache::disabled()).unwrap();
+    let t = trace_with(Backend::from_env().unwrap(), &cmd, &HashCache::disabled()).unwrap();
     assert_eq!(t.exit, Exit::Code(0));
     // A tool dropped into bin/ later would shadow /usr/bin/env.
     assert!(

@@ -9,7 +9,8 @@ const EV_EXIT: u32 = 2;
 const EV_FORK: u32 = 3;
 const EV_TASK_EXIT: u32 = 4;
 const EV_EXEC_OPEN: u32 = 5;
-const EV_TID_CHANGE: u32 = 6;
+const EV_EXEC_DONE: u32 = 6;
+const EXIT_PATH_OFF: usize = 32768;
 
 const HDR: usize = 24;
 const FACTS: usize = 72;
@@ -39,8 +40,11 @@ pub enum Event {
         tgid: i32,
         nr: i64,
         args: [u64; 6],
-        /// Path argument as given (`None`: unreadable, or no path argument).
+        /// Path argument as given (`None`: no path argument, or `path_fault`).
         path: Option<OsString>,
+        /// The path wasn't readable at entry; the exit record (or, for a
+        /// successful execve, the exec record) carries it.
+        path_fault: bool,
         /// Directory a relative path (or a getdents fd) refers to.
         base: Option<Walked>,
         /// sockaddr family for connect/bind/sendto/sendmsg.
@@ -60,6 +64,8 @@ pub enum Event {
         /// readlink target or getdents buffer.
         data: Vec<u8>,
         data_truncated: bool,
+        /// Path argument re-read at exit when it faulted at entry.
+        path: Option<OsString>,
     },
     Fork {
         tid: i32,
@@ -69,10 +75,13 @@ pub enum Event {
     TaskExit {
         tid: i32,
     },
-    /// execve from a non-leader thread: it now has the leader's tid.
-    TidChange {
-        old: i32,
+    /// A successful execve. `new` differs from `tid` when a non-leader
+    /// thread exec'd: it now has the leader's tid.
+    ExecDone {
+        tid: i32,
         new: i32,
+        /// The filename argument, as the kernel copied it.
+        filename: OsString,
     },
     ExecOpen {
         tid: i32,
@@ -157,6 +166,7 @@ pub fn parse(b: &[u8]) -> Option<Event> {
                 nr: u64_at(b, 24) as i64,
                 args,
                 path: has_path.then(|| cstr(&b[TAIL..(TAIL + path_len).min(b.len())])),
+                path_fault: u16_at(b, 102) != 0,
                 base,
                 family: u16_at(b, 96),
                 family_truncated: u16_at(b, 98) != 0,
@@ -182,6 +192,10 @@ pub fn parse(b: &[u8]) -> Option<Event> {
                     .map(<[u8]>::to_vec)
                     .unwrap_or_default(),
                 data_truncated: u16_at(b, 202) != 0,
+                path: match u32_at(b, 204) as usize {
+                    0 => None,
+                    n => b.get(EXIT_PATH_OFF..EXIT_PATH_OFF + n).map(cstr),
+                },
             }
         }
         EV_FORK => Event::Fork {
@@ -190,10 +204,14 @@ pub fn parse(b: &[u8]) -> Option<Event> {
             child_tgid: u32_at(b, 28) as i32,
         },
         EV_TASK_EXIT => Event::TaskExit { tid },
-        EV_TID_CHANGE => Event::TidChange {
-            old: tid,
-            new: u32_at(b, 24) as i32,
-        },
+        EV_EXEC_DONE => {
+            let n = u32_at(b, 28) as usize;
+            Event::ExecDone {
+                tid,
+                new: u32_at(b, 24) as i32,
+                filename: cstr(&b[32..(32 + n).min(b.len())]),
+            }
+        }
         EV_EXEC_OPEN => {
             // facts@24 name_len@96 real_off@100 real_len@104 real_complete@108; tail@112
             const TAIL: usize = 112;

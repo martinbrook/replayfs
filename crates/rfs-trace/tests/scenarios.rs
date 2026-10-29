@@ -4,18 +4,61 @@
 //! happened inside it (paths as `$T/...`) plus taint kinds, and compared
 //! with `tests/golden/<name>.json`. Regenerate with `RFS_UPDATE_GOLDEN=1`.
 //!
-//! M2: the same goldens are the agreement test for the eBPF backend, so a
-//! diff here is either a tracer bug or a deliberate, reviewed policy change.
+//! M2: the same goldens are the agreement test for the eBPF backend
+//! (`RFS_TRACER=ebpf`, as root), so a diff here is either a tracer bug or a
+//! deliberate, reviewed policy change.
 
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use rfs_store::hashcache::HashCache;
-use rfs_trace::{trace, Command, Trace};
+use rfs_trace::{trace_with, Backend, Command, Trace};
 use serde_json::{json, Value};
 
+thread_local! {
+    static BACKEND: std::cell::Cell<Backend> = const { std::cell::Cell::new(Backend::Ptrace) };
+}
+
 fn run(dir: &Path, argv: &[&str]) -> Trace {
+    run_with(BACKEND.get(), dir, argv)
+}
+
+/// The whole trace, not just the scenario dir: the loader, libc, locale and
+/// /proc reads must agree between backends too.
+fn full(d: &Path, t: &Trace) -> Value {
+    let norm = |s: String| proc_pids(&s.replace(d.to_str().unwrap(), "$T"));
+    let mut reads: Vec<String> = t
+        .reads
+        .iter()
+        .map(|r| norm(serde_json::to_string(r).unwrap()))
+        .collect();
+    reads.sort();
+    let mut taints: Vec<String> = t.taints.iter().map(|t| format!("{:?}", t.kind)).collect();
+    taints.sort();
+    taints.dedup();
+    let mut written: Vec<String> = t.written.iter().map(|p| norm(p.display().to_string())).collect();
+    written.sort();
+    json!({ "exit": serde_json::to_value(t.exit).unwrap(), "reads": reads, "written": written, "taints": taints })
+}
+
+/// `/proc/1234/...` -> `/proc/PID/...`: pids differ between two runs.
+fn proc_pids(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("/proc/") {
+        out.push_str(&rest[..i + 6]);
+        rest = &rest[i + 6..];
+        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if n > 0 {
+            out.push_str("PID");
+            rest = &rest[n..];
+        }
+    }
+    out + rest
+}
+
+fn run_with(backend: Backend, dir: &Path, argv: &[&str]) -> Trace {
     let cmd = Command {
         argv: argv.iter().map(Into::into).collect(),
         env: vec![("PATH".into(), "/usr/bin:/bin".into())],
@@ -23,7 +66,7 @@ fn run(dir: &Path, argv: &[&str]) -> Trace {
         stdout: None,
         stderr: None,
     };
-    trace(&cmd, &HashCache::disabled()).unwrap()
+    trace_with(backend, &cmd, &HashCache::disabled()).unwrap()
 }
 
 fn sh(dir: &Path, script: &str) -> Trace {
@@ -72,11 +115,45 @@ fn reduce(d: &Path, t: &Trace) -> Value {
     })
 }
 
-fn check(name: &str, setup: impl FnOnce(&Path), act: impl FnOnce(&Path) -> Trace) {
-    let tmp = tempfile::tempdir().unwrap();
-    let d: PathBuf = tmp.path().canonicalize().unwrap();
-    setup(&d);
-    let got = reduce(&d, &act(&d));
+fn check(name: &str, setup: impl Fn(&Path), act: impl Fn(&Path) -> Trace) {
+    let backend = Backend::from_env().unwrap();
+    let once = |b: Backend| {
+        BACKEND.set(b);
+        let tmp = tempfile::tempdir().unwrap();
+        let d: PathBuf = tmp.path().canonicalize().unwrap();
+        setup(&d);
+        let t = act(&d);
+        (reduce(&d, &t), full(&d, &t))
+    };
+    let (got, whole) = once(backend);
+    if backend == Backend::Ebpf {
+        let (_, reference) = once(Backend::Ptrace);
+        if whole != reference {
+            let diff = |k: &str| {
+                let l: Vec<&Value> = whole[k]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| !reference[k].as_array().unwrap().contains(v))
+                    .collect();
+                let r: Vec<&Value> = reference[k]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| !whole[k].as_array().unwrap().contains(v))
+                    .collect();
+                format!("{k}: eBPF only {l:#?}\n{k}: ptrace only {r:#?}\n")
+            };
+            panic!(
+                "scenario {name}: backends disagree (exit {} vs {})\n{}{}{}",
+                whole["exit"],
+                reference["exit"],
+                diff("reads"),
+                diff("written"),
+                diff("taints")
+            );
+        }
+    }
     let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
         .join(format!("{name}.json"));

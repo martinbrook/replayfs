@@ -153,3 +153,126 @@ pub unsafe fn install(prog: &[sock_filter]) -> bool {
             &fprog as *const sock_fprog,
         ) == 0
 }
+
+// ---------------------------------------------------------------------------
+// M2: user-notification filter for the eBPF backend (docs/decisions.md D4).
+
+const BPF_JSET_K: u16 = 0x45;
+const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+
+/// Syscalls that create, remove, rename or modify a path: the supervisor
+/// takes their entry-time observations while the task is blocked.
+/// `open`/`openat` are added conditionally (write access, O_CREAT or
+/// O_TRUNC); `openat2` keeps its flags in memory, so it always notifies.
+pub const NOTIFY: &[c_long] = &[
+    libc::SYS_creat,
+    libc::SYS_openat2,
+    libc::SYS_mkdir,
+    libc::SYS_mkdirat,
+    libc::SYS_rmdir,
+    libc::SYS_unlink,
+    libc::SYS_unlinkat,
+    libc::SYS_rename,
+    libc::SYS_renameat,
+    libc::SYS_renameat2,
+    libc::SYS_link,
+    libc::SYS_linkat,
+    libc::SYS_symlink,
+    libc::SYS_symlinkat,
+    libc::SYS_mknod,
+    libc::SYS_mknodat,
+    libc::SYS_chmod,
+    libc::SYS_fchmodat,
+    libc::SYS_fchmodat2,
+    libc::SYS_chown,
+    libc::SYS_lchown,
+    libc::SYS_fchownat,
+    libc::SYS_truncate,
+    libc::SYS_utime,
+    libc::SYS_utimes,
+    libc::SYS_futimesat,
+    libc::SYS_utimensat,
+    libc::SYS_setxattr,
+    libc::SYS_lsetxattr,
+    libc::SYS_removexattr,
+    libc::SYS_lremovexattr,
+];
+
+/// O_ACCMODE | O_CREAT | O_TRUNC: an open that may write.
+pub const OPEN_WRITES: u32 = (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) as u32;
+
+/// ```text
+///   ld arch;  jeq X86_64 ? +1 : +0;  ret NOTIF        ; foreign ABI
+///   ld nr;    jge X32_BIT -> NOTIF
+///   jeq open -> OPEN;  jeq openat -> OPENAT
+///   jeq notify_0 -> NOTIF ... ;  ret ALLOW
+///   OPEN:   ld args[1];  jset OPEN_WRITES -> NOTIF : ALLOW
+///   OPENAT: ld args[2];  jset OPEN_WRITES -> NOTIF : ALLOW
+///   NOTIF:  ret USER_NOTIF
+///   ALLOW2: ret ALLOW
+/// ```
+pub fn notify_filter() -> Vec<sock_filter> {
+    let n = NOTIFY.len();
+    assert!(n + 10 < 250, "jump offsets must fit in u8");
+    let mut p = vec![
+        stmt(BPF_LD_W_ABS, 4),
+        jump(BPF_JEQ_K, AUDIT_ARCH_X86_64, 1, 0),
+        stmt(BPF_RET_K, SECCOMP_RET_USER_NOTIF),
+        stmt(BPF_LD_W_ABS, 0),
+    ];
+    // Layout after this point (relative index r from here):
+    //   0: jge X32            -> NOTIF
+    //   1: jeq open           -> OPEN
+    //   2: jeq openat         -> OPENAT
+    //   3..3+n: jeq notify_i  -> NOTIF
+    //   3+n: ret ALLOW
+    //   4+n: OPEN:   ld args[1] lo
+    //   5+n:         jset -> NOTIF : ALLOW2
+    //   6+n: OPENAT: ld args[2] lo
+    //   7+n:         jset -> NOTIF : ALLOW2
+    //   8+n: NOTIF:  ret USER_NOTIF
+    //   9+n: ALLOW2: ret ALLOW
+    let open_blk = 4 + n;
+    let openat_blk = 6 + n;
+    let notif = 8 + n;
+    let allow2 = 9 + n;
+    let rel = |from: usize, to: usize| (to - from - 1) as u8;
+    p.push(jump(BPF_JGE_K, X32_SYSCALL_BIT, rel(0, notif), 0));
+    p.push(jump(BPF_JEQ_K, libc::SYS_open as u32, rel(1, open_blk), 0));
+    p.push(jump(BPF_JEQ_K, libc::SYS_openat as u32, rel(2, openat_blk), 0));
+    for (i, nr) in NOTIFY.iter().enumerate() {
+        p.push(jump(BPF_JEQ_K, *nr as u32, rel(3 + i, notif), 0));
+    }
+    p.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    // seccomp_data.args[i] at 16 + 8 * i; the low word comes first (LE).
+    p.push(stmt(BPF_LD_W_ABS, 16 + 8));
+    p.push(jump(BPF_JSET_K, OPEN_WRITES, rel(5 + n, notif), rel(5 + n, allow2)));
+    p.push(stmt(BPF_LD_W_ABS, 16 + 16));
+    p.push(jump(BPF_JSET_K, OPEN_WRITES, rel(7 + n, notif), rel(7 + n, allow2)));
+    p.push(stmt(BPF_RET_K, SECCOMP_RET_USER_NOTIF));
+    p.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    p
+}
+
+/// Install `prog` with a user-notification listener; returns the listener
+/// fd, or -1. Async-signal-safe (runs in the forked child).
+///
+/// # Safety
+/// `prog` must outlive the call.
+pub unsafe fn install_notify(prog: &[sock_filter]) -> i32 {
+    const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
+    const SECCOMP_FILTER_FLAG_NEW_LISTENER: libc::c_ulong = 1 << 3;
+    let fprog = sock_fprog {
+        len: prog.len() as u16,
+        filter: prog.as_ptr() as *mut sock_filter,
+    };
+    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+        return -1;
+    }
+    libc::syscall(
+        libc::SYS_seccomp,
+        SECCOMP_SET_MODE_FILTER,
+        SECCOMP_FILTER_FLAG_NEW_LISTENER,
+        &fprog as *const sock_fprog,
+    ) as i32
+}

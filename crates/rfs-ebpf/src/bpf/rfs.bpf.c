@@ -96,6 +96,11 @@ struct inflight {
 	s64 nr;
 	u64 args[6];
 	struct facts lookup; /* filled by fexit/filename_lookup */
+	/* The path argument was not readable at entry (page not resident:
+	 * non-sleepable BPF can't fault it in). Re-read at exit, after the
+	 * kernel's own copy faulted it in. */
+	u32 fault;
+	u32 _pad;
 };
 
 /* tid -> syscall in progress. */
@@ -345,10 +350,10 @@ int BPF_PROG(sys_enter, struct pt_regs *regs, long id)
 	in.args[4] = BPF_CORE_READ(regs, r8);
 	in.args[5] = BPF_CORE_READ(regs, r9);
 	u32 tid = (u32)bpf_get_current_pid_tgid();
-	if (!compat && *cls != CLS_TAINT)
+	if (!compat && *cls == CLS_WRITE) {
 		bpf_map_update_elem(&inflight, &tid, &in, BPF_ANY);
-	if (!compat && *cls == CLS_WRITE)
 		return 0;
+	}
 
 	struct scratch *s = bpf_map_lookup_elem(&scratch, &zero);
 	if (!s)
@@ -369,7 +374,7 @@ int BPF_PROG(sys_enter, struct pt_regs *regs, long id)
 	} else if (path_arg(id, in.args, &upath, &dirfd)) {
 		long n = bpf_probe_read_user_str(&s->b[sizeof(*e)], PATH_MAX, upath);
 		if (n < 0)
-			n = 0, e->path_fault = 1;
+			n = 0, e->path_fault = 1, in.fault = 1;
 		e->path_len = n;
 		off += n;
 		if (n > 0 && relative(upath)) {
@@ -402,6 +407,8 @@ int BPF_PROG(sys_enter, struct pt_regs *regs, long id)
 		if (n > 8)
 			e->family_truncated = 1;
 	}
+	if (!compat && *cls == CLS_READ)
+		bpf_map_update_elem(&inflight, &tid, &in, BPF_ANY);
 	e->h.len = off;
 	emit(action, s->b, off);
 	return 0;
@@ -552,6 +559,18 @@ int BPF_PROG(sys_exit, struct pt_regs *regs, long ret)
 		}
 		}
 	}
+	/* A successful execve returns in the new image: the old string is gone
+	 * (the exec event carries the kernel's copy instead). */
+	bool execd = (nr == NR_execve || nr == NR_execveat) && ret == 0;
+	const char *upath = 0;
+	int dirfd;
+	if (in->fault && !execd && path_arg(nr, in->args, &upath, &dirfd)) {
+		long n = bpf_probe_read_user_str(&s->b[EXIT_PATH_OFF], PATH_MAX, upath);
+		if (n > 0) {
+			e->path_len = n;
+			off = EXIT_PATH_OFF + n;
+		}
+	}
 	bpf_map_delete_elem(&inflight, &tid);
 	e->h.len = off;
 	emit(action, s->b, off);
@@ -600,22 +619,33 @@ int BPF_PROG(on_exit, struct task_struct *p)
 	return 0;
 }
 
-/* A non-leader thread that execs takes over the leader's pid. */
+/* Every successful execve: the kernel's copy of the filename (the user
+ * string is gone by now), and the tid change when a non-leader thread execs
+ * (it takes over the leader's pid). */
 SEC("tp_btf/sched_process_exec")
-int BPF_PROG(on_exec, struct task_struct *p, int old_pid)
+int BPF_PROG(on_exec, struct task_struct *p, int old_pid, struct linux_binprm *bprm)
 {
 	u32 tgid = BPF_CORE_READ(p, tgid);
 	u64 *act = bpf_map_lookup_elem(&tracked, &tgid);
 	if (!act)
 		return 0;
-	struct fork_ev e = {};
-	e.h.type = EV_TID_CHANGE;
-	e.h.tid = old_pid;
-	e.h.tgid = tgid;
-	e.h.action = *act;
-	e.h.len = sizeof(e);
-	e.child_tid = BPF_CORE_READ(p, pid);
-	e.child_tgid = tgid;
-	emit(*act, &e, sizeof(e));
+	u32 cpu = bpf_get_smp_processor_id();
+	struct scratch *s = bpf_map_lookup_elem(&scratch, &cpu);
+	if (!s)
+		return 0;
+	struct exec_done_ev *e = (void *)s->b;
+	__builtin_memset(e, 0, sizeof(*e));
+	e->h.type = EV_EXEC_DONE;
+	e->h.tid = old_pid;
+	e->h.tgid = tgid;
+	e->h.action = *act;
+	e->new_tid = BPF_CORE_READ(p, pid);
+	const char *fn = BPF_CORE_READ(bprm, filename);
+	long n = bpf_probe_read_kernel_str(&s->b[sizeof(*e)], PATH_MAX, fn);
+	if (n < 0)
+		n = 0;
+	e->name_len = n;
+	e->h.len = sizeof(*e) + n;
+	emit(*act, s->b, sizeof(*e) + n);
 	return 0;
 }

@@ -19,6 +19,7 @@
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("rfs-trace (M0) only supports x86_64");
 
+mod ebpf;
 mod exec;
 mod mem;
 mod seccomp;
@@ -833,4 +834,33 @@ fn trace_loop(
         }
     }
     Ok(())
+}
+
+/// Which tracer records an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// ptrace + seccomp (M0): the reference.
+    Ptrace,
+    /// eBPF reads + seccomp user notification for writes (M2). Needs
+    /// CAP_BPF + CAP_PERFMON.
+    Ebpf,
+}
+
+impl Backend {
+    /// `RFS_TRACER=ebpf|ptrace`; ptrace when unset.
+    pub fn from_env() -> Result<Backend> {
+        match std::env::var("RFS_TRACER").as_deref() {
+            Err(_) | Ok("") | Ok("ptrace") => Ok(Backend::Ptrace),
+            Ok("ebpf") => Ok(Backend::Ebpf),
+            Ok(other) => bail!("RFS_TRACER={other}: expected ptrace or ebpf"),
+        }
+    }
+}
+
+/// Run `cmd` under the chosen tracer.
+pub fn trace_with(backend: Backend, cmd: &Command, hc: &HashCache) -> Result<Trace> {
+    match backend {
+        Backend::Ptrace => trace(cmd, hc),
+        Backend::Ebpf => ebpf::trace(cmd, hc),
+    }
 }

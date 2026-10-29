@@ -22,7 +22,7 @@ enum ev_type {
 	EV_FORK = 3,
 	EV_TASK_EXIT = 4,
 	EV_EXEC_OPEN = 5,
-	EV_TID_CHANGE = 6, /* struct fork_ev: tid = old pid, child_tid = new */
+	EV_EXEC_DONE = 6,
 };
 
 struct hdr {
@@ -80,8 +80,12 @@ struct exit_ev {
 	u32 data_len;
 	u16 real_complete;
 	u16 data_truncated;
-	u32 _pad;
+	/* Path re-read at exit (see inflight.fault), at EXIT_PATH_OFF. */
+	u32 path_len;
 };
+
+/* Past the largest real-path walk (MAX_DEPTH * NAME_MAX) and readlink data. */
+#define EXIT_PATH_OFF 32768
 
 struct fork_ev {
 	struct hdr h;
@@ -101,13 +105,23 @@ struct exec_ev {
 	u16 _pad;
 };
 
+/* Tail: the filename as the kernel copied it (name_len incl. NUL).
+ * h.tid is the tid that called execve; new_tid differs when a non-leader
+ * thread exec'd. */
+struct exec_done_ev {
+	struct hdr h;
+	u32 new_tid;
+	u32 name_len;
+};
+
 #define OFF(t, f) __builtin_offsetof(struct t, f)
 _Static_assert(sizeof(struct hdr) == 24, "hdr");
 _Static_assert(sizeof(struct facts) == 72 && OFF(facts, valid) == 64 && OFF(facts, ctime_nsec) == 48, "facts");
 _Static_assert(sizeof(struct enter_ev) == 104 && OFF(enter_ev, path_len) == 80 && OFF(enter_ev, path_fault) == 102, "enter");
 _Static_assert(sizeof(struct exit_ev) == 208 && OFF(exit_ev, lookup) == 112 && OFF(exit_ev, real_off) == 184 &&
 		       OFF(exit_ev, data_truncated) == 202, "exit");
-_Static_assert(sizeof(struct fork_ev) == 32, "fork");
+_Static_assert(sizeof(struct fork_ev) == 32 && sizeof(struct exec_done_ev) == 32, "fork");
+_Static_assert(OFF(exit_ev, path_len) == 204, "exit path");
 _Static_assert(sizeof(struct exec_ev) == 112 && OFF(exec_ev, name_len) == 96 && OFF(exec_ev, real_complete) == 108, "exec");
 
 #endif

@@ -40,6 +40,7 @@ pub enum Class {
     Taint = 3,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Msg {
     Ev(Event),
     /// Everything committed to the ring before the matching
