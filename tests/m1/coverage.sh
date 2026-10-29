@@ -22,6 +22,8 @@
 #   REPLAY   1 (default) runs step 2
 #   PLAIN    1 runs step 3 (default 0: one more full build)
 #   SKIP_SOONG=1  reuse the Ninja files from a previous run
+#   OUT_DIR  build output dir, relative to TOP (default out); another name
+#            keeps an existing out/ untouched
 #   MIN_PCT  pass threshold (default 95)
 #   JOBS     ninja -j (default 4: JVM actions plus the ~8 GB Ninja graph
 #            overrun 15 GB of RAM at -j8)
@@ -29,6 +31,9 @@
 #   RFS_TRACER   ptrace (default), ebpf or dual (M2, docs/m2-design.md);
 #                RFS_TRACED names the rfs-traced socket if not the default
 set -uo pipefail
+OUT_DIR=${OUT_DIR:-out}
+case $OUT_DIR in /*|*..*) echo "OUT_DIR must be a name relative to TOP" >&2; exit 2 ;; esac
+export OUT_DIR
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 NINJA=${NINJA:-$ROOT/third_party/ninja/out/ninja}
 RFS_EXEC=$ROOT/target/release/rfs-exec
@@ -78,7 +83,7 @@ if [ "${SKIP_SOONG:-0}" != 1 ]; then
     || die "soong_ui failed"
 fi
 PRODUCT=${LUNCH%%-*}
-NINJA_FILE=out/combined-$PRODUCT.ninja
+NINJA_FILE=$OUT_DIR/combined-$PRODUCT.ninja
 [ -f "$TOP/$NINJA_FILE" ] || die "no $NINJA_FILE"
 # Same environment as tests/m0/aosp-exit-test.sh (docs/m0-aosp.md A3), plus
 # OUT_DIR, which soong_ui exports and commands use (header-abi-dumper
@@ -89,7 +94,7 @@ JDK=$(ls -d "$TOP"/prebuilts/jdk/jdk21/linux-x86 "$TOP"/prebuilts/jdk/jdk*/linux
 ACTION_PATH=$TOP/prebuilts/build-tools/path/linux-x86:$TOP/prebuilts/build-tools/linux-x86/bin${JDK:+:$JDK/bin}:/usr/bin:/bin
 # Rust code reads TARGET_BUILD_VARIANT at compile time (authfs_service's
 # env!()); soong_ui exports it and TARGET_PRODUCT from lunch.
-ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR=out ${JDK:+JAVA_HOME="$JDK"}
+ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR="$OUT_DIR" ${JDK:+JAVA_HOME="$JDK"}
       TARGET_PRODUCT="$PRODUCT" TARGET_BUILD_VARIANT="${LUNCH##*-}" PYTHONDONTWRITEBYTECODE=1 RFS_STORE="$RFS_STORE" RFS_ROOT="$RFS_ROOT"
       ${RFS_ENV_ALLOW:+RFS_ENV_ALLOW="$RFS_ENV_ALLOW"}
       ${RFS_HOST_PREFIXES:+RFS_HOST_PREFIXES="$RFS_HOST_PREFIXES"}
