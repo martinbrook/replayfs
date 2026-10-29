@@ -11,6 +11,7 @@
 //! crate knows nothing about records.
 
 pub mod events;
+pub mod remote;
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -26,6 +27,98 @@ use aya::{Btf, Ebpf, EbpfLoader};
 
 pub use events::{Event, Facts, Walked};
 
+/// Syscalls the eBPF backend decodes, by class. The seccomp side
+/// (`rfs-trace`) notifies exactly the [`Class::Write`] ones.
+/// Syscalls that create, remove, rename or modify a path: the supervisor
+/// takes their entry-time observations while the task is blocked.
+/// `open`/`openat` are added conditionally (write access, O_CREAT or
+/// O_TRUNC); `openat2` keeps its flags in memory, so it always notifies.
+pub const NOTIFY: &[libc::c_long] = &[
+    libc::SYS_creat,
+    libc::SYS_openat2,
+    libc::SYS_mkdir,
+    libc::SYS_mkdirat,
+    libc::SYS_rmdir,
+    libc::SYS_unlink,
+    libc::SYS_unlinkat,
+    libc::SYS_rename,
+    libc::SYS_renameat,
+    libc::SYS_renameat2,
+    libc::SYS_link,
+    libc::SYS_linkat,
+    libc::SYS_symlink,
+    libc::SYS_symlinkat,
+    libc::SYS_mknod,
+    libc::SYS_mknodat,
+    libc::SYS_chmod,
+    libc::SYS_fchmodat,
+    libc::SYS_fchmodat2,
+    libc::SYS_chown,
+    libc::SYS_lchown,
+    libc::SYS_fchownat,
+    libc::SYS_truncate,
+    libc::SYS_utime,
+    libc::SYS_utimes,
+    libc::SYS_futimesat,
+    libc::SYS_utimensat,
+    libc::SYS_setxattr,
+    libc::SYS_lsetxattr,
+    libc::SYS_removexattr,
+    libc::SYS_lremovexattr,
+];
+
+/// How the kernel side reports each syscall the ptrace backend decodes.
+pub fn classes() -> Vec<(i64, Class)> {
+    use libc::*;
+    let read = [
+        SYS_open,
+        SYS_openat,
+        SYS_stat,
+        SYS_lstat,
+        SYS_newfstatat,
+        SYS_statx,
+        SYS_access,
+        SYS_faccessat,
+        SYS_faccessat2,
+        SYS_readlink,
+        SYS_readlinkat,
+        SYS_chdir,
+        SYS_getdents,
+        SYS_getdents64,
+        SYS_execve,
+        SYS_execveat,
+        SYS_connect,
+    ];
+    let taint = [
+        SYS_socket,
+        SYS_bind,
+        SYS_listen,
+        SYS_sendto,
+        SYS_sendmsg,
+        SYS_sendmmsg,
+        SYS_ioctl,
+        SYS_getrandom,
+        SYS_io_uring_setup,
+        SYS_unshare,
+        SYS_setns,
+        SYS_mount,
+        SYS_umount2,
+        SYS_chroot,
+        SYS_pivot_root,
+        SYS_open_tree,
+        SYS_move_mount,
+        SYS_fsopen,
+        SYS_fsmount,
+        SYS_name_to_handle_at,
+        SYS_open_by_handle_at,
+    ];
+    read.iter()
+        .map(|n| (*n, Class::Read))
+        .chain(NOTIFY.iter().map(|n| (*n, Class::Write)))
+        .chain(taint.iter().map(|n| (*n, Class::Taint)))
+        .collect()
+}
+
 pub static BPF_OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/rfs.bpf.o"));
 
 /// How the kernel side treats a syscall (`sysclass` map; events.h CLS_*).
@@ -40,9 +133,9 @@ pub enum Class {
     Taint = 3,
 }
 
-#[allow(clippy::large_enum_variant)]
 pub enum Msg {
-    Ev(Event),
+    /// One raw ring-buffer record (see [`events::parse`]).
+    Ev(Vec<u8>),
     /// Everything committed to the ring before the matching
     /// [`Session::sync`] call has been delivered.
     Barrier(u64),
@@ -214,11 +307,9 @@ fn reader(inner: Arc<Inner>, mut ring: RingBuf<MapData>) {
                     continue;
                 };
                 let Some(sub) = subs.get(&action) else { continue };
-                if let Some(ev) = events::parse(&item) {
-                    let _ = sub.tx.send(Msg::Ev(ev));
-                    if !woken.contains(&action) {
-                        woken.push(action);
-                    }
+                let _ = sub.tx.send(Msg::Ev(item.to_vec()));
+                if !woken.contains(&action) {
+                    woken.push(action);
                 }
             }
             for (action, seq) in syncs {
@@ -266,8 +357,8 @@ impl Session {
         self.wake.as_raw_fd()
     }
 
-    /// Events delivered so far, without waiting.
-    pub fn take(&self) -> Vec<Event> {
+    /// Raw records delivered so far, without waiting.
+    pub fn take_raw(&self) -> Vec<Vec<u8>> {
         drain(self.wake.as_raw_fd());
         let mut out = Vec::new();
         while let Ok(m) = self.rx.try_recv() {
@@ -278,9 +369,10 @@ impl Session {
         out
     }
 
-    /// Every event committed before this call (in particular everything a
-    /// task now blocked in a seccomp notification did before it).
-    pub fn sync(&mut self) -> Result<Vec<Event>> {
+    /// Every raw record committed before this call (in particular
+    /// everything a task now blocked in a seccomp notification did before
+    /// it).
+    pub fn sync_raw(&mut self) -> Result<Vec<Vec<u8>>> {
         self.sync_seq += 1;
         let seq = self.sync_seq;
         self.inner.syncs.lock().unwrap().push((self.action, seq));
@@ -331,5 +423,62 @@ impl Drop for Session {
                 let _ = m.remove(&self.action);
             }
         }
+    }
+}
+
+/// What the eBPF backend needs from an action's event stream: in-process
+/// ([`Session`], as root) or through `rfs-traced` ([`remote::Remote`]).
+pub trait Events {
+    /// Start tracing `tgid` and everything it forks from then on.
+    fn track(&mut self, tgid: i32) -> Result<()>;
+    /// Readable when records may be waiting.
+    fn wake_fd(&self) -> RawFd;
+    /// Records delivered so far, without waiting.
+    fn take(&mut self) -> Result<Vec<Event>>;
+    /// Every record committed before this call.
+    fn sync(&mut self) -> Result<Vec<Event>>;
+    /// Records the kernel side could not deliver (valid after a `sync`).
+    fn lost(&mut self) -> u64;
+    /// access()-family exits carry lookup facts (fexit hook attached).
+    fn lookup_facts(&self) -> bool;
+}
+
+fn parse_all(raw: Vec<Vec<u8>>) -> Vec<Event> {
+    raw.iter().filter_map(|r| events::parse(r)).collect()
+}
+
+/// An in-process session plus the collector's capabilities.
+pub struct Local {
+    pub session: Session,
+    lookup_facts: bool,
+}
+
+impl Collector {
+    pub fn local(&self) -> Result<Local> {
+        Ok(Local {
+            session: self.session()?,
+            lookup_facts: self.lookup_facts,
+        })
+    }
+}
+
+impl Events for Local {
+    fn track(&mut self, tgid: i32) -> Result<()> {
+        self.session.track(tgid)
+    }
+    fn wake_fd(&self) -> RawFd {
+        self.session.wake_fd()
+    }
+    fn take(&mut self) -> Result<Vec<Event>> {
+        Ok(parse_all(self.session.take_raw()))
+    }
+    fn sync(&mut self) -> Result<Vec<Event>> {
+        Ok(parse_all(self.session.sync_raw()?))
+    }
+    fn lost(&mut self) -> u64 {
+        self.session.lost()
+    }
+    fn lookup_facts(&self) -> bool {
+        self.lookup_facts
     }
 }

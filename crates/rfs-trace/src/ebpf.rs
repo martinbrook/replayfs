@@ -32,7 +32,7 @@ use anyhow::{bail, Context, Result};
 use nix::sys::signal::Signal;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{fork, ForkResult, Pid};
-use rfs_ebpf::{Class, Collector, Event, Facts, Session};
+use rfs_ebpf::{classes, Collector, Event, Events, Facts};
 use rfs_store::hashcache::HashCache;
 use rfs_store::observe;
 use rfs_store::{FileKind, Observation};
@@ -41,61 +41,17 @@ use crate::mem::{clean, dirent_names};
 use crate::state::{has_dotdot, Real, State};
 use crate::{cstring, is_ip, real_of, seccomp, Command, Exit, Op, SyscallInfo, TaintKind, Trace, Tracer, OP_SECCOMP};
 
-/// How the kernel side reports each syscall the ptrace backend decodes.
-pub fn classes() -> Vec<(i64, Class)> {
-    use libc::*;
-    let read = [
-        SYS_open,
-        SYS_openat,
-        SYS_stat,
-        SYS_lstat,
-        SYS_newfstatat,
-        SYS_statx,
-        SYS_access,
-        SYS_faccessat,
-        SYS_faccessat2,
-        SYS_readlink,
-        SYS_readlinkat,
-        SYS_chdir,
-        SYS_getdents,
-        SYS_getdents64,
-        SYS_execve,
-        SYS_execveat,
-        SYS_connect,
-    ];
-    let taint = [
-        SYS_socket,
-        SYS_bind,
-        SYS_listen,
-        SYS_sendto,
-        SYS_sendmsg,
-        SYS_sendmmsg,
-        SYS_ioctl,
-        SYS_getrandom,
-        SYS_io_uring_setup,
-        SYS_unshare,
-        SYS_setns,
-        SYS_mount,
-        SYS_umount2,
-        SYS_chroot,
-        SYS_pivot_root,
-        SYS_open_tree,
-        SYS_move_mount,
-        SYS_fsopen,
-        SYS_fsmount,
-        SYS_name_to_handle_at,
-        SYS_open_by_handle_at,
-    ];
-    read.iter()
-        .map(|n| (*n, Class::Read))
-        .chain(seccomp::NOTIFY.iter().map(|n| (*n, Class::Write)))
-        .chain(taint.iter().map(|n| (*n, Class::Taint)))
-        .collect()
-}
-
-/// The per-process collector (needs CAP_BPF + CAP_PERFMON).
-pub fn collector() -> Result<&'static Collector> {
-    Collector::global(&classes())
+/// The action's event stream: through `rfs-traced` if `RFS_TRACED` names
+/// its socket or the default socket exists, else a collector loaded in this
+/// process (needs CAP_BPF + CAP_PERFMON).
+pub fn events() -> Result<Box<dyn Events>> {
+    let socket = std::env::var_os("RFS_TRACED").map(PathBuf::from);
+    let default = Path::new(rfs_ebpf::remote::DEFAULT_SOCKET);
+    match socket {
+        Some(s) if !s.as_os_str().is_empty() => Ok(Box::new(rfs_ebpf::remote::Remote::connect(&s)?)),
+        _ if default.exists() => Ok(Box::new(rfs_ebpf::remote::Remote::connect(default)?)),
+        _ => Ok(Box::new(Collector::global(&classes())?.local()?)),
+    }
 }
 
 // struct seccomp_notif / seccomp_notif_resp (linux/seccomp.h).
@@ -137,9 +93,9 @@ struct Pending {
     family: u16,
 }
 
-struct Backend<'a, 'b> {
+struct Backend<'a> {
     t: Tracer<'a>,
-    session: &'b mut Session,
+    session: Box<dyn Events>,
     /// Write-type syscalls decoded at their seccomp stop, waiting for the
     /// return value.
     writes: HashMap<i32, (i64, Op)>,
@@ -150,8 +106,7 @@ struct Backend<'a, 'b> {
 
 /// Run `cmd` under the eBPF backend until it and all its descendants exit.
 pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
-    let collector = collector()?;
-    let mut session = collector.session()?;
+    let mut session = events()?;
 
     let argv: Vec<CString> = cmd.argv.iter().map(|a| cstring(a)).collect::<Result<_>>()?;
     let envp: Vec<CString> = cmd
@@ -231,11 +186,11 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
             st,
             procs: HashMap::new(),
         },
-        session: &mut session,
+        lookup_facts: session.lookup_facts(),
+        session,
         writes: HashMap::new(),
         reads: HashMap::new(),
         live: HashSet::from([child.as_raw()]),
-        lookup_facts: collector.has_lookup_facts(),
     };
     let r = b.run(child, listener.as_raw_fd());
     let exit = match r {
@@ -255,7 +210,7 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
     Ok(b.t.st.finish(exit))
 }
 
-impl Backend<'_, '_> {
+impl Backend<'_> {
     fn run(&mut self, child: Pid, listener: RawFd) -> Result<Exit> {
         let mut exit = None;
         loop {
@@ -272,7 +227,7 @@ impl Backend<'_, '_> {
                 },
             ];
             unsafe { libc::poll(fds.as_mut_ptr(), 2, 20) };
-            for ev in self.session.take() {
+            for ev in self.session.take()? {
                 self.event(ev);
             }
             if fds[0].revents & libc::POLLIN != 0 {

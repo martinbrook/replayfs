@@ -160,43 +160,7 @@ pub unsafe fn install(prog: &[sock_filter]) -> bool {
 const BPF_JSET_K: u16 = 0x45;
 const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
 
-/// Syscalls that create, remove, rename or modify a path: the supervisor
-/// takes their entry-time observations while the task is blocked.
-/// `open`/`openat` are added conditionally (write access, O_CREAT or
-/// O_TRUNC); `openat2` keeps its flags in memory, so it always notifies.
-pub const NOTIFY: &[c_long] = &[
-    libc::SYS_creat,
-    libc::SYS_openat2,
-    libc::SYS_mkdir,
-    libc::SYS_mkdirat,
-    libc::SYS_rmdir,
-    libc::SYS_unlink,
-    libc::SYS_unlinkat,
-    libc::SYS_rename,
-    libc::SYS_renameat,
-    libc::SYS_renameat2,
-    libc::SYS_link,
-    libc::SYS_linkat,
-    libc::SYS_symlink,
-    libc::SYS_symlinkat,
-    libc::SYS_mknod,
-    libc::SYS_mknodat,
-    libc::SYS_chmod,
-    libc::SYS_fchmodat,
-    libc::SYS_fchmodat2,
-    libc::SYS_chown,
-    libc::SYS_lchown,
-    libc::SYS_fchownat,
-    libc::SYS_truncate,
-    libc::SYS_utime,
-    libc::SYS_utimes,
-    libc::SYS_futimesat,
-    libc::SYS_utimensat,
-    libc::SYS_setxattr,
-    libc::SYS_lsetxattr,
-    libc::SYS_removexattr,
-    libc::SYS_lremovexattr,
-];
+pub use rfs_ebpf::NOTIFY;
 
 /// O_ACCMODE | O_CREAT | O_TRUNC: an open that may write.
 pub const OPEN_WRITES: u32 = (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) as u32;
