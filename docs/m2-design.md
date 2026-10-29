@@ -30,7 +30,10 @@ Refactor `rfs-trace` so the current `on_entry`/`on_exit` logic consumes a
 backend-neutral ordered `Op` stream with already-resolved paths. ptrace and eBPF
 are just two producers. Policy (`was_written`, `replace`, self-written listings,
 taints, `rfs-exec/policy.rs`) is shared code, so agreement on policy is by
-construction and any diff comes from capture alone. Output stays `Trace`.
+construction and any diff comes from capture alone. Output stays `Trace`. **Done** (`crates/rfs-trace/src/state.rs`): `State` takes
+every filesystem fact as an argument; golden traces in
+`crates/rfs-trace/tests/golden/` pin the ptrace behaviour and become the eBPF
+agreement test.
 
 ### 2.2 Kernel side (new crate `rfs-ebpf`, libbpf-rs + CO-RE C program)
 - Hooks: `tp_btf/sys_enter` + `tp_btf/sys_exit` filtered to the same syscall set
@@ -73,6 +76,7 @@ one round trip per destructive op, not per syscall.
 | E5 | Pre-state notif not delivered (filter missing in a process) | in-place-modified input recorded wrong | filter installed before exec with NO_NEW_PRIVS, inherited by every descendant; startup self-test |
 | E6 | Cross-thread ordering in the ringbuf | written-before-read decisions differ | same race exists in ptrace (stop order); within a thread order is exact |
 | E7 | io_uring / handle-based opens | invisible I/O | taint, unchanged |
+| E8 | Facts ptrace reads live during the stop besides observations: kernel-resolved paths for `..` reads and for every written path's parent, "is this a dir" after mkdir/rename, and the `#!`/`PT_INTERP` loader of an exec | self-written read taken as an input or vice versa; missed loader | captured in the kernel: dentry walk of the opened file / VFS-hook dentries (`vfs_unlink`, `vfs_rename`, `vfs_mkdir`), `i_mode`, and kernel-internal opens during execve (LSM `file_open`); covered by the golden scenarios |
 
 ## 4. Validation plan
 

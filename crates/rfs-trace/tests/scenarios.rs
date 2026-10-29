@@ -77,7 +77,9 @@ fn check(name: &str, setup: impl FnOnce(&Path), act: impl FnOnce(&Path) -> Trace
     let d: PathBuf = tmp.path().canonicalize().unwrap();
     setup(&d);
     let got = reduce(&d, &act(&d));
-    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(format!("{name}.json"));
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(format!("{name}.json"));
     let pretty = serde_json::to_string_pretty(&got).unwrap() + "\n";
     if std::env::var_os("RFS_UPDATE_GOLDEN").is_some() {
         fs::create_dir_all(golden.parent().unwrap()).unwrap();
@@ -186,7 +188,15 @@ fn removes_renames_links() {
         |d| {
             files(
                 d,
-                &[("del", "d"), ("src", "s"), ("a", "A"), ("b", "B"), ("lnk_src", "L"), ("m", "M"), ("indir/f", "")],
+                &[
+                    ("del", "d"),
+                    ("src", "s"),
+                    ("a", "A"),
+                    ("b", "B"),
+                    ("lnk_src", "L"),
+                    ("m", "M"),
+                    ("indir/f", ""),
+                ],
             )
         },
         |d| {
