@@ -188,6 +188,15 @@ impl Collector {
         let mut bpf = EbpfLoader::new()
             .btf(Some(&btf))
             .set_max_entries("scratch", cpus)
+            // Test hook: a tiny ring (e.g. 4096) to check that lost records
+            // make actions uncacheable.
+            .set_max_entries(
+                "events",
+                std::env::var("RFS_EBPF_RING_BYTES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(64 << 20),
+            )
             .load(BPF_OBJ)
             .context("loading rfs.bpf.o")?;
         for (prog, tp) in [

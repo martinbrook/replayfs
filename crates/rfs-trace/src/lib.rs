@@ -634,6 +634,25 @@ fn cstring(s: &std::ffi::OsStr) -> Result<CString> {
 
 /// Run `cmd` under the tracer until it and all its descendants exit.
 pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
+    Ok(trace_impl(cmd, hc, None)?.0)
+}
+
+/// Dual mode (M2 validation): one execution, recorded by ptrace and by the
+/// eBPF backend at once. The eBPF backend takes its reads from the kernel
+/// events as usual; its write-type syscalls stop in ptrace instead of a
+/// seccomp notification (USER_NOTIF would take precedence over ptrace's
+/// TRACE), at the same point and with the same entry-time observations.
+/// Returns (ptrace, eBPF).
+pub fn trace_dual(cmd: &Command, hc: &HashCache) -> Result<(Trace, Trace)> {
+    let (p, e) = trace_impl(cmd, hc, Some(ebpf::events()?))?;
+    Ok((p, e.expect("dual")))
+}
+
+fn trace_impl(
+    cmd: &Command,
+    hc: &HashCache,
+    dual: Option<Box<dyn rfs_ebpf::Events>>,
+) -> Result<(Trace, Option<Trace>)> {
     // Everything the child needs is allocated before fork.
     let argv: Vec<CString> = cmd.argv.iter().map(|a| cstring(a)).collect::<Result<_>>()?;
     let envp: Vec<CString> = cmd
@@ -701,6 +720,17 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
     };
     t.procs.insert(child, Proc::default());
     t.st.pids.insert(child.as_raw());
+    let mut dual = match dual {
+        Some(mut events) => {
+            if let Err(e) = events.track(child.as_raw()) {
+                let _ = nix::sys::signal::kill(child, Signal::SIGKILL);
+                let _ = waitpid(child, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD));
+                return Err(e);
+            }
+            Some(ebpf::Backend::new(hc, events, child))
+        }
+        None => None,
+    };
     ptrace::cont(child, None)?;
 
     // __WNOTHREAD: only our own tracees, so several tracers can run in one
@@ -717,7 +747,7 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         };
     };
 
-    let r = trace_loop(&mut t, child, &mut exit, resume);
+    let r = trace_loop(&mut t, &mut dual, child, &mut exit, resume);
     if let Err(e) = r {
         // Don't leave tracees stopped: nobody would reap them, and whoever
         // holds their pipes (rfs-exec's tee threads) would wait forever.
@@ -732,16 +762,24 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         return Err(e);
     }
     let exit = exit.context("root process exit status never seen")?;
-    Ok(t.st.finish(exit))
+    let second = match dual {
+        Some(d) => Some(d.finish(exit)?),
+        None => None,
+    };
+    Ok((t.st.finish(exit), second))
 }
 
 fn trace_loop(
     t: &mut Tracer,
+    dual: &mut Option<ebpf::Backend>,
     child: Pid,
     exit: &mut Option<Exit>,
     resume: impl Fn(&Tracer, Pid, Option<Signal>),
 ) -> Result<()> {
     loop {
+        if let Some(d) = dual.as_mut() {
+            d.pump()?;
+        }
         let status = match waitpid(None, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD)) {
             Ok(s) => s,
             Err(nix::errno::Errno::ECHILD) => break,
@@ -759,6 +797,11 @@ fn trace_loop(
                     );
                     resume(t, pid, None);
                     continue;
+                }
+                if let Some(d) = dual.as_mut() {
+                    if seccomp::notifies(info.arch, info.data[0], &info.data[1..7]) {
+                        d.stop(pid, &info)?;
+                    }
                 }
                 let op = t.on_entry(pid, &info);
                 if !matches!(op, Op::Done) {
@@ -842,17 +885,21 @@ pub enum Backend {
     /// ptrace + seccomp (M0): the reference.
     Ptrace,
     /// eBPF reads + seccomp user notification for writes (M2). Needs
-    /// CAP_BPF + CAP_PERFMON.
+    /// CAP_BPF + CAP_PERFMON, or `rfs-traced`.
     Ebpf,
+    /// Both on the same execution ([`trace_dual`]); ptrace's trace is the
+    /// one recorded.
+    Dual,
 }
 
 impl Backend {
-    /// `RFS_TRACER=ebpf|ptrace`; ptrace when unset.
+    /// `RFS_TRACER=ptrace|ebpf|dual`; ptrace when unset.
     pub fn from_env() -> Result<Backend> {
         match std::env::var("RFS_TRACER").as_deref() {
             Err(_) | Ok("") | Ok("ptrace") => Ok(Backend::Ptrace),
             Ok("ebpf") => Ok(Backend::Ebpf),
-            Ok(other) => bail!("RFS_TRACER={other}: expected ptrace or ebpf"),
+            Ok("dual") => Ok(Backend::Dual),
+            Ok(other) => bail!("RFS_TRACER={other}: expected ptrace, ebpf or dual"),
         }
     }
 }
@@ -862,5 +909,45 @@ pub fn trace_with(backend: Backend, cmd: &Command, hc: &HashCache) -> Result<Tra
     match backend {
         Backend::Ptrace => trace(cmd, hc),
         Backend::Ebpf => ebpf::trace(cmd, hc),
+        Backend::Dual => Ok(trace_dual(cmd, hc)?.0),
     }
+}
+
+/// Differences between two traces of the same execution (dual mode), as
+/// (what, path or detail) pairs; empty when they agree.
+pub fn diff(ptrace: &Trace, ebpf: &Trace) -> Vec<(String, String)> {
+    use std::collections::BTreeSet;
+    let mut out = Vec::new();
+    let reads = |t: &Trace| -> BTreeSet<String> { t.reads.iter().map(|r| serde_json::to_string(r).unwrap()).collect() };
+    let (rp, re) = (reads(ptrace), reads(ebpf));
+    out.extend(
+        rp.difference(&re)
+            .map(|r| ("read missed by ebpf".to_string(), r.clone())),
+    );
+    out.extend(re.difference(&rp).map(|r| ("read only in ebpf".to_string(), r.clone())));
+    let written = |t: &Trace| -> BTreeSet<PathBuf> { t.written.iter().cloned().collect() };
+    let (wp, we) = (written(ptrace), written(ebpf));
+    out.extend(
+        wp.difference(&we)
+            .map(|p| ("write missed by ebpf".to_string(), p.display().to_string())),
+    );
+    out.extend(
+        we.difference(&wp)
+            .map(|p| ("write only in ebpf".to_string(), p.display().to_string())),
+    );
+    let taints =
+        |t: &Trace| -> BTreeSet<String> { t.taints.iter().map(|t| format!("{:?}: {}", t.kind, t.detail)).collect() };
+    let (tp, te) = (taints(ptrace), taints(ebpf));
+    out.extend(
+        tp.difference(&te)
+            .map(|t| ("taint missed by ebpf".to_string(), t.clone())),
+    );
+    out.extend(
+        te.difference(&tp)
+            .map(|t| ("taint only in ebpf".to_string(), t.clone())),
+    );
+    if ptrace.exit != ebpf.exit {
+        out.push(("exit".to_string(), format!("{:?} vs {:?}", ptrace.exit, ebpf.exit)));
+    }
+    out
 }

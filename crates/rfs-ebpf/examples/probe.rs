@@ -3,32 +3,12 @@
 use std::ffi::CString;
 
 use nix::unistd::{fork, ForkResult};
-use rfs_ebpf::{Class, Collector};
+use rfs_ebpf::{classes, Collector, Events};
 
 fn main() -> anyhow::Result<()> {
     env_logger::init();
-    let classes: Vec<(i64, Class)> = [
-        libc::SYS_openat,
-        libc::SYS_open,
-        libc::SYS_newfstatat,
-        libc::SYS_statx,
-        libc::SYS_execve,
-        libc::SYS_getdents64,
-        libc::SYS_access,
-        libc::SYS_faccessat,
-        libc::SYS_readlink,
-        libc::SYS_chdir,
-    ]
-    .iter()
-    .map(|n| (*n, Class::Read))
-    .chain([
-        (libc::SYS_unlinkat, Class::Write),
-        (libc::SYS_mkdir, Class::Write),
-        (libc::SYS_socket, Class::Taint),
-    ])
-    .collect();
-    let c = Collector::load(&classes)?;
-    let mut s = c.session()?;
+    let c = Collector::load(&classes())?;
+    let mut s = c.local()?;
     let argv: Vec<CString> = std::env::args().skip(1).map(|a| CString::new(a).unwrap()).collect();
     let mut argv_p: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
     argv_p.push(std::ptr::null());

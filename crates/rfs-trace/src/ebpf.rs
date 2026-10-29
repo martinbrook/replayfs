@@ -93,7 +93,7 @@ struct Pending {
     family: u16,
 }
 
-struct Backend<'a> {
+pub(crate) struct Backend<'a> {
     t: Tracer<'a>,
     session: Box<dyn Events>,
     /// Write-type syscalls decoded at their seccomp stop, waiting for the
@@ -178,20 +178,7 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
     nix::unistd::write(&go_w, b"x").context("starting the action")?;
     drop(go_w);
 
-    let mut st = State::default();
-    st.pids.insert(child.as_raw());
-    let mut b = Backend {
-        t: Tracer {
-            hc,
-            st,
-            procs: HashMap::new(),
-        },
-        lookup_facts: session.lookup_facts(),
-        session,
-        writes: HashMap::new(),
-        reads: HashMap::new(),
-        live: HashSet::from([child.as_raw()]),
-    };
+    let mut b = Backend::new(hc, session, child);
     let r = b.run(child, listener.as_raw_fd());
     let exit = match r {
         Ok(exit) => exit,
@@ -203,14 +190,63 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
             return Err(e);
         }
     };
-    let lost = b.session.lost();
-    if lost > 0 {
-        b.t.taint(TaintKind::Unobservable, format!("{lost} trace events lost"));
-    }
-    Ok(b.t.st.finish(exit))
+    b.finish(exit)
 }
 
-impl Backend<'_> {
+impl<'a> Backend<'a> {
+    /// `root` must already be tracked by `session`.
+    pub(crate) fn new(hc: &'a HashCache, session: Box<dyn Events>, root: Pid) -> Backend<'a> {
+        let mut st = State::default();
+        st.pids.insert(root.as_raw());
+        Backend {
+            t: Tracer {
+                hc,
+                st,
+                procs: HashMap::new(),
+            },
+            lookup_facts: session.lookup_facts(),
+            session,
+            writes: HashMap::new(),
+            reads: HashMap::new(),
+            live: HashSet::from([root.as_raw()]),
+        }
+    }
+
+    /// Once every task of the action has exited.
+    pub(crate) fn finish(mut self, exit: Exit) -> Result<Trace> {
+        for ev in self.session.sync()? {
+            self.event(ev);
+        }
+        let lost = self.session.lost();
+        if lost > 0 {
+            self.t
+                .taint(TaintKind::Unobservable, format!("{lost} trace events lost"));
+        }
+        Ok(self.t.st.finish(exit))
+    }
+
+    /// Process whatever has arrived, without waiting.
+    pub(crate) fn pump(&mut self) -> Result<()> {
+        for ev in self.session.take()? {
+            self.event(ev);
+        }
+        Ok(())
+    }
+
+    /// `tid` is blocked at the entry of a write-type syscall (a seccomp
+    /// notification, or a ptrace stop in dual mode).
+    pub(crate) fn stop(&mut self, tid: Pid, info: &SyscallInfo) -> Result<()> {
+        // Everything the action did before this syscall, first.
+        for ev in self.session.sync()? {
+            self.event(ev);
+        }
+        let op = self.t.on_entry(tid, info);
+        if !matches!(op, Op::Done) {
+            self.writes.insert(tid.as_raw(), (info.data[0] as i64, op));
+        }
+        Ok(())
+    }
+
     fn run(&mut self, child: Pid, listener: RawFd) -> Result<Exit> {
         let mut exit = None;
         loop {
@@ -227,9 +263,7 @@ impl Backend<'_> {
                 },
             ];
             unsafe { libc::poll(fds.as_mut_ptr(), 2, 20) };
-            for ev in self.session.take()? {
-                self.event(ev);
-            }
+            self.pump()?;
             if fds[0].revents & libc::POLLIN != 0 {
                 self.notification(listener)?;
             }
@@ -247,6 +281,11 @@ impl Backend<'_> {
                 if self.live.is_empty() {
                     break;
                 }
+                // A lost exit record must not hang us (the loss itself
+                // already taints the action).
+                if self.session.lost() > 0 {
+                    self.live.retain(|tid| Path::new(&format!("/proc/{tid}")).exists());
+                }
             }
         }
         Ok(exit.unwrap())
@@ -258,10 +297,6 @@ impl Backend<'_> {
             // ENOENT: the task died before we read it.
             return Ok(());
         }
-        // Everything the action did before this syscall, first.
-        for ev in self.session.sync()? {
-            self.event(ev);
-        }
         let mut info = SyscallInfo {
             op: OP_SECCOMP,
             arch: n.arch,
@@ -269,11 +304,7 @@ impl Backend<'_> {
         };
         info.data[0] = n.nr as u32 as u64;
         info.data[1..7].copy_from_slice(&n.args);
-        let tid = Pid::from_raw(n.pid as i32);
-        let op = self.t.on_entry(tid, &info);
-        if !matches!(op, Op::Done) {
-            self.writes.insert(n.pid as i32, (n.nr as i64, op));
-        }
+        self.stop(Pid::from_raw(n.pid as i32), &info)?;
         let mut resp = NotifResp {
             id: n.id,
             val: 0,
@@ -472,7 +503,10 @@ impl Backend<'_> {
             }
             SYS_listen => self.t.taint(TaintKind::Network, "listen"),
             SYS_sendto | SYS_sendmsg | SYS_sendmmsg => {
-                if is_ip(family) {
+                // Same details as the ptrace backend (dual mode compares them).
+                if is_ip(family) && nr == SYS_sendto {
+                    self.t.taint(TaintKind::Network, format!("sendto family {family}"));
+                } else if is_ip(family) {
                     self.t
                         .taint(TaintKind::Network, format!("syscall {nr} to an IP address"));
                 } else if family_truncated {

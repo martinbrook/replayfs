@@ -21,7 +21,15 @@ thread_local! {
 }
 
 fn run(dir: &Path, argv: &[&str]) -> Trace {
-    run_with(BACKEND.get(), dir, argv)
+    let backend = BACKEND.get();
+    if backend == Backend::Dual {
+        let cmd = command(dir, argv);
+        let (p, e) = rfs_trace::trace_dual(&cmd, &HashCache::disabled()).unwrap();
+        let d = rfs_trace::diff(&p, &e);
+        assert!(d.is_empty(), "dual mode: ptrace and eBPF disagree on {argv:?}: {d:#?}");
+        return p;
+    }
+    run_with(backend, dir, argv)
 }
 
 /// The whole trace, not just the scenario dir: the loader, libc, locale and
@@ -58,15 +66,18 @@ fn proc_pids(s: &str) -> String {
     out + rest
 }
 
-fn run_with(backend: Backend, dir: &Path, argv: &[&str]) -> Trace {
-    let cmd = Command {
+fn command(dir: &Path, argv: &[&str]) -> Command {
+    Command {
         argv: argv.iter().map(Into::into).collect(),
         env: vec![("PATH".into(), "/usr/bin:/bin".into())],
         cwd: dir.to_path_buf(),
         stdout: None,
         stderr: None,
-    };
-    trace_with(backend, &cmd, &HashCache::disabled()).unwrap()
+    }
+}
+
+fn run_with(backend: Backend, dir: &Path, argv: &[&str]) -> Trace {
+    trace_with(backend, &command(dir, argv), &HashCache::disabled()).unwrap()
 }
 
 fn sh(dir: &Path, script: &str) -> Trace {

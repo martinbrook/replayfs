@@ -240,3 +240,17 @@ pub unsafe fn install_notify(prog: &[sock_filter]) -> i32 {
         &fprog as *const sock_fprog,
     ) as i32
 }
+
+/// The same decision as [`notify_filter`], for a decoded syscall (dual mode
+/// stops these in ptrace instead).
+pub fn notifies(arch: u32, nr: u64, args: &[u64]) -> bool {
+    if arch != AUDIT_ARCH_X86_64 || nr as u32 >= X32_SYSCALL_BIT {
+        return true;
+    }
+    let nr = nr as c_long;
+    match nr {
+        libc::SYS_open => args[1] as u32 & OPEN_WRITES != 0,
+        libc::SYS_openat => args[2] as u32 & OPEN_WRITES != 0,
+        _ => NOTIFY.contains(&nr),
+    }
+}
