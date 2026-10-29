@@ -164,6 +164,9 @@ python3 -c "import sys; sys.exit(0 if $PCT >= $MIN_PCT else 1)" \
   || fail "$PCT% cacheable < $MIN_PCT% (see $WORK/coverage.md)"
 $PYLOG outs "$S/record.jsonl" miss > "$S/outputs.list"
 $PYLOG hash "$TOP" "$S/outputs.list" > "$S/record.sha"
+# On a fresh out/ the preflight finds none of the no-input outputs, so the
+# next clean would delete them for good (A7). The record build made them.
+if [ ! -s "$K.list" ]; then echo "== keep no-input outputs made by the record build"; keep_noinput; fi
 disk "$TOP"
 
 if [ "${REPLAY:-1}" = 1 ]; then
