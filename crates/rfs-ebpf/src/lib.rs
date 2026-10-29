@@ -1,0 +1,334 @@
+//! replayfs M2 tracer, kernel side and its event stream.
+//!
+//! [`Collector`] loads `src/bpf/rfs.bpf.c` once, reads its ring buffer on a
+//! thread and hands each action's records to that action's [`Session`]. One
+//! collector serves every action on the machine: the BPF programs see all
+//! syscalls system-wide and filter on the `tracked` map, so loading one copy
+//! per action would multiply the cost. Loading needs CAP_BPF + CAP_PERFMON
+//! (root in practice).
+//!
+//! Syscall decoding, policy and the seccomp side live in `rfs-trace`; this
+//! crate knows nothing about records.
+
+pub mod events;
+
+use std::collections::HashMap;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use aya::maps::{Array, HashMap as BpfHashMap, MapData, RingBuf};
+use aya::programs::{BtfTracePoint, FExit};
+use aya::{Btf, Ebpf, EbpfLoader};
+
+pub use events::{Event, Facts, Walked};
+
+pub static BPF_OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/rfs.bpf.o"));
+
+/// How the kernel side treats a syscall (`sysclass` map; events.h CLS_*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Class {
+    /// Enter record (arguments, path, base dir) and exit record with result.
+    Read = 1,
+    /// Exit record with the return value only: decoded through seccomp.
+    Write = 2,
+    /// Enter record only.
+    Taint = 3,
+}
+
+pub enum Msg {
+    Ev(Event),
+    /// Everything committed to the ring before the matching
+    /// [`Session::sync`] call has been delivered.
+    Barrier(u64),
+}
+
+struct Sub {
+    tx: Sender<Msg>,
+    wake: OwnedFd,
+}
+
+struct Inner {
+    bpf: Mutex<Ebpf>,
+    subs: Mutex<HashMap<u64, Sub>>,
+    syncs: Mutex<Vec<(u64, u64)>>,
+    /// eventfd: wakes the reader for a sync request.
+    kick: OwnedFd,
+    next_action: AtomicU64,
+}
+
+pub struct Collector {
+    inner: Arc<Inner>,
+    lookup_facts: bool,
+    exec_facts: bool,
+}
+
+fn eventfd() -> Result<OwnedFd> {
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("eventfd");
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn poke(fd: RawFd) {
+    let one = 1u64;
+    unsafe { libc::write(fd, &one as *const u64 as *const libc::c_void, 8) };
+}
+
+fn drain(fd: RawFd) {
+    let mut v = 0u64;
+    unsafe { libc::read(fd, &mut v as *mut u64 as *mut libc::c_void, 8) };
+}
+
+impl Collector {
+    /// Load and attach the programs. `classes` maps syscall numbers to how
+    /// the kernel side should report them.
+    pub fn load(classes: &[(i64, Class)]) -> Result<Collector> {
+        let btf = Btf::from_sys_fs().context("reading kernel BTF (/sys/kernel/btf/vmlinux)")?;
+        let cpus = aya::util::nr_cpus().map_err(|(_, e)| e).context("possible CPUs")? as u32;
+        let mut bpf = EbpfLoader::new()
+            .btf(Some(&btf))
+            .set_max_entries("scratch", cpus)
+            .load(BPF_OBJ)
+            .context("loading rfs.bpf.o")?;
+        for (prog, tp) in [
+            ("sys_enter", "sys_enter"),
+            ("sys_exit", "sys_exit"),
+            ("on_fork", "sched_process_fork"),
+            ("on_exit", "sched_process_exit"),
+            ("on_exec", "sched_process_exec"),
+        ] {
+            let p: &mut BtfTracePoint = bpf.program_mut(prog).context(prog)?.try_into()?;
+            p.load(tp, &btf).map_err(|e| anyhow!("loading {prog}: {e:?}"))?;
+            p.attach().with_context(|| format!("attaching {prog}"))?;
+        }
+        // fexit hooks add facts the tracepoints can't see (the inode an
+        // access() lookup found, the files execve opens). Some kernels refuse
+        // them (EPERM in the cloud sandbox); userspace then falls back to
+        // observing those paths itself, as ptrace does, only later.
+        let mut fexit = Vec::new();
+        for (prog, func) in [("lookup_exit", "filename_lookup"), ("open_exec_exit", "do_open_execat")] {
+            let p: &mut FExit = bpf.program_mut(prog).context(prog)?.try_into()?;
+            let r = p
+                .load(func, &btf)
+                .map_err(|e| anyhow!("{e:?}"))
+                .and_then(|_| p.attach().map(|_| ()).map_err(|e| anyhow!("{e}")));
+            match r {
+                Ok(()) => fexit.push(prog),
+                Err(e) => eprintln!("rfs-ebpf: fexit/{func} unavailable, falling back: {e}"),
+            }
+        }
+        {
+            let mut cls: Array<&mut MapData, u8> = Array::try_from(bpf.map_mut("sysclass").context("sysclass")?)?;
+            for (nr, c) in classes {
+                cls.set(*nr as u32, *c as u8, 0)?;
+            }
+        }
+        let ring = RingBuf::try_from(bpf.take_map("events").context("events map")?)?;
+        let inner = Arc::new(Inner {
+            bpf: Mutex::new(bpf),
+            subs: Mutex::new(HashMap::new()),
+            syncs: Mutex::new(Vec::new()),
+            kick: eventfd()?,
+            next_action: AtomicU64::new(1),
+        });
+        let lookup_facts = fexit.contains(&"lookup_exit");
+        let exec_facts = fexit.contains(&"open_exec_exit");
+        let r = inner.clone();
+        std::thread::Builder::new()
+            .name("rfs-ebpf-reader".into())
+            .spawn(move || reader(r, ring))?;
+        Ok(Collector {
+            inner,
+            lookup_facts,
+            exec_facts,
+        })
+    }
+
+    /// access()-family exits carry the inode the lookup found.
+    pub fn has_lookup_facts(&self) -> bool {
+        self.lookup_facts
+    }
+
+    /// execve reports every file the kernel opened for it.
+    pub fn has_exec_facts(&self) -> bool {
+        self.exec_facts
+    }
+
+    /// One collector per process, loaded on first use.
+    pub fn global(classes: &[(i64, Class)]) -> Result<&'static Collector> {
+        static C: OnceLock<std::result::Result<Collector, String>> = OnceLock::new();
+        C.get_or_init(|| Collector::load(classes).map_err(|e| format!("{e:#}")))
+            .as_ref()
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    pub fn session(&self) -> Result<Session> {
+        let action = self.inner.next_action.fetch_add(1, Ordering::Relaxed) | (std::process::id() as u64) << 32;
+        let (tx, rx) = mpsc::channel();
+        let wake = eventfd()?;
+        let wake_r = wake.try_clone()?;
+        self.inner.subs.lock().unwrap().insert(action, Sub { tx, wake });
+        Ok(Session {
+            inner: self.inner.clone(),
+            action,
+            rx,
+            wake: wake_r,
+            sync_seq: 0,
+        })
+    }
+}
+
+fn reader(inner: Arc<Inner>, mut ring: RingBuf<MapData>) {
+    let ring_fd = ring.as_raw_fd();
+    let kick = inner.kick.as_raw_fd();
+    loop {
+        let mut fds = [
+            libc::pollfd {
+                fd: ring_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: kick,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        unsafe { libc::poll(fds.as_mut_ptr(), 2, 50) };
+        drain(kick);
+        // Take the sync requests before draining: a request is answered only
+        // by a drain that started after it was made.
+        let syncs = std::mem::take(&mut *inner.syncs.lock().unwrap());
+        let mut woken: Vec<u64> = Vec::new();
+        {
+            let subs = inner.subs.lock().unwrap();
+            while let Some(item) = ring.next() {
+                let Some(action) = events::action_of(&item) else {
+                    continue;
+                };
+                let Some(sub) = subs.get(&action) else { continue };
+                if let Some(ev) = events::parse(&item) {
+                    let _ = sub.tx.send(Msg::Ev(ev));
+                    if !woken.contains(&action) {
+                        woken.push(action);
+                    }
+                }
+            }
+            for (action, seq) in syncs {
+                if let Some(sub) = subs.get(&action) {
+                    let _ = sub.tx.send(Msg::Barrier(seq));
+                    if !woken.contains(&action) {
+                        woken.push(action);
+                    }
+                }
+            }
+            for a in woken {
+                if let Some(sub) = subs.get(&a) {
+                    poke(sub.wake.as_raw_fd());
+                }
+            }
+        }
+    }
+}
+
+/// One action's view of the event stream.
+pub struct Session {
+    inner: Arc<Inner>,
+    action: u64,
+    rx: Receiver<Msg>,
+    wake: OwnedFd,
+    sync_seq: u64,
+}
+
+impl Session {
+    pub fn action(&self) -> u64 {
+        self.action
+    }
+
+    /// Start tracing `tgid` (and, from then on, everything it forks).
+    pub fn track(&self, tgid: i32) -> Result<()> {
+        let mut bpf = self.inner.bpf.lock().unwrap();
+        let mut m: BpfHashMap<&mut MapData, u32, u64> =
+            BpfHashMap::try_from(bpf.map_mut("tracked").context("tracked")?)?;
+        m.insert(tgid as u32, self.action, 0)?;
+        Ok(())
+    }
+
+    /// Readable when events (or a barrier) are waiting.
+    pub fn wake_fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+
+    /// Events delivered so far, without waiting.
+    pub fn take(&self) -> Vec<Event> {
+        drain(self.wake.as_raw_fd());
+        let mut out = Vec::new();
+        while let Ok(m) = self.rx.try_recv() {
+            if let Msg::Ev(e) = m {
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    /// Every event committed before this call (in particular everything a
+    /// task now blocked in a seccomp notification did before it).
+    pub fn sync(&mut self) -> Result<Vec<Event>> {
+        self.sync_seq += 1;
+        let seq = self.sync_seq;
+        self.inner.syncs.lock().unwrap().push((self.action, seq));
+        poke(self.inner.kick.as_raw_fd());
+        let mut out = Vec::new();
+        loop {
+            match self.rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Msg::Ev(e)) => out.push(e),
+                Ok(Msg::Barrier(s)) if s == seq => break,
+                Ok(Msg::Barrier(_)) => {}
+                Err(e) => return Err(anyhow!("event reader stalled: {e}")),
+            }
+        }
+        drain(self.wake.as_raw_fd());
+        Ok(out)
+    }
+
+    /// Records the kernel side could not deliver for this action.
+    pub fn lost(&self) -> u64 {
+        let bpf = self.inner.bpf.lock().unwrap();
+        let Some(map) = bpf.map("lost") else { return u64::MAX };
+        let Ok(m) = BpfHashMap::<&MapData, u64, u64>::try_from(map) else {
+            return u64::MAX;
+        };
+        m.get(&self.action, 0).unwrap_or(0)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.inner.subs.lock().unwrap().remove(&self.action);
+        let mut bpf = self.inner.bpf.lock().unwrap();
+        if let Some(map) = bpf.map_mut("tracked") {
+            if let Ok(mut m) = BpfHashMap::<&mut MapData, u32, u64>::try_from(map) {
+                let mine: Vec<u32> = m
+                    .iter()
+                    .filter_map(|kv| kv.ok())
+                    .filter(|(_, a)| *a == self.action)
+                    .map(|(k, _)| k)
+                    .collect();
+                for k in mine {
+                    let _ = m.remove(&k);
+                }
+            }
+        }
+        if let Some(map) = bpf.map_mut("lost") {
+            if let Ok(mut m) = BpfHashMap::<&mut MapData, u64, u64>::try_from(map) {
+                let _ = m.remove(&self.action);
+            }
+        }
+    }
+}

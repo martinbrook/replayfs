@@ -45,6 +45,12 @@ Java tools (javac, turbine, kotlinc, d8/r8, metalava) are made cacheable, not fr
 
 **Replay-divergence risk:** none from the decision itself; the JVM policy changes carry their own (see [m1.md](m1.md)).
 
+## D4. M2 pre-state capture: eBPF + seccomp user notification
+
+**Milestone:** M2. **Decided by martin 2026-10-29** (see [m2-design.md](m2-design.md) section 2.4, contradiction C3).
+
+eBPF can't stop a task, so it can't hash an input right before the action destroys it. The M2 tracer is eBPF for reads plus a seccomp filter that returns `SECCOMP_RET_USER_NOTIF` for write-type syscalls; the supervisor takes the same entry-time observations ptrace takes today while the task is blocked, then lets the syscall continue. Rejected: pure eBPF with "destructive op on an earlier-read input makes the action uncacheable" (hit-rate loss), and measuring first.
+
 ## Choices made while building M0
 
 These fill gaps in the plan. Three of them contradict the plan as written and are flagged.

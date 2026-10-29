@@ -1,0 +1,15 @@
+[package]
+name = "rfs-ebpf"
+description = "replayfs production tracer (M2): eBPF read capture + seccomp user-notif for writes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+aya = "0.13"
+
+[dev-dependencies]
+nix.workspace = true
+env_logger = "0.11"
