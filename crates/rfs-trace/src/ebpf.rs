@@ -42,14 +42,15 @@ use crate::state::{has_dotdot, Real, State};
 use crate::{cstring, is_ip, real_of, seccomp, Command, Exit, Op, SyscallInfo, TaintKind, Trace, Tracer, OP_SECCOMP};
 
 /// The action's event stream: through `rfs-traced` if `RFS_TRACED` names
-/// its socket or the default socket exists, else a collector loaded in this
-/// process (needs CAP_BPF + CAP_PERFMON).
+/// its socket, or if it is unset and the default socket exists; else (also
+/// for an empty `RFS_TRACED`) a collector loaded in this process (needs
+/// CAP_BPF + CAP_PERFMON).
 pub fn events() -> Result<Box<dyn Events>> {
     let socket = std::env::var_os("RFS_TRACED").map(PathBuf::from);
     let default = Path::new(rfs_ebpf::remote::DEFAULT_SOCKET);
     match socket {
         Some(s) if !s.as_os_str().is_empty() => Ok(Box::new(rfs_ebpf::remote::Remote::connect(&s)?)),
-        _ if default.exists() => Ok(Box::new(rfs_ebpf::remote::Remote::connect(default)?)),
+        None if default.exists() => Ok(Box::new(rfs_ebpf::remote::Remote::connect(default)?)),
         _ => Ok(Box::new(Collector::global(&classes())?.local()?)),
     }
 }

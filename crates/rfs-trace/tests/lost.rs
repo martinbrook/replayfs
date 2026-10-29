@@ -7,7 +7,9 @@ use rfs_trace::{trace_with, Backend, Command, TaintKind};
 
 #[test]
 fn lost_events_taint_the_action() {
-    if Backend::from_env().unwrap() != Backend::Ebpf {
+    // The 4 KB ring is this process's own collector, so it needs root;
+    // through rfs-traced the daemon's ring is used.
+    if Backend::from_env().unwrap() != Backend::Ebpf || unsafe { libc::geteuid() } != 0 {
         return;
     }
     std::env::set_var("RFS_EBPF_RING_BYTES", "4096");

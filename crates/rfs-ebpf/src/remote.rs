@@ -13,7 +13,7 @@
 //! (`OK <flags>` / `ERR <message>`). The first frame is a reply carrying the
 //! collector's flags. Closing the connection ends the session.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -110,9 +110,12 @@ fn client(collector: &'static Collector, conn: UnixStream) -> Result<()> {
         flags |= FLAG_EXEC;
     }
     frame(&mut out, K_REPLY, format!("OK {flags}").as_bytes())?;
-    conn.set_nonblocking(true)?;
-    let mut lines = BufReader::new(conn.try_clone()?);
-    let mut buf = String::new();
+    // The socket stays blocking: a clone shares the file description, so a
+    // non-blocking reader would make `out` fail with EAGAIN as soon as a
+    // burst of records fills the send buffer. Commands are read with
+    // MSG_DONTWAIT instead, and writes block until the client catches up.
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
     loop {
         let mut fds = [
             libc::pollfd {
@@ -130,16 +133,34 @@ fn client(collector: &'static Collector, conn: UnixStream) -> Result<()> {
         for r in session.take_raw() {
             frame(&mut out, K_EVENT, &r)?;
         }
-        if fds[0].revents & (libc::POLLIN | libc::POLLHUP) == 0 {
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
             continue;
         }
         loop {
-            buf.clear();
-            match lines.read_line(&mut buf) {
-                Ok(0) => return Ok(()), // client gone: session drops, untracks
-                Ok(_) => command(collector, &mut session, &mut out, buf.trim(), peer_pid, peer_uid)?,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e.into()),
+            let n = unsafe {
+                libc::recv(
+                    conn.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n == 0 {
+                return Ok(()); // client gone: session drops, untracks
+            }
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                match e.kind() {
+                    std::io::ErrorKind::WouldBlock => break,
+                    std::io::ErrorKind::Interrupted => continue,
+                    _ => return Err(e.into()),
+                }
+            }
+            pending.extend_from_slice(&buf[..n as usize]);
+            while let Some(i) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=i).collect();
+                let line = String::from_utf8_lossy(&line[..i]);
+                command(collector, &mut session, &mut out, line.trim(), peer_pid, peer_uid)?;
             }
         }
     }

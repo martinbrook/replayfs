@@ -18,3 +18,9 @@ jobs:
       # dual mode on the same execution). Loading BPF needs root.
       - run: sudo -E env "PATH=$PATH" RFS_TRACER=ebpf cargo test --release -p rfs-trace
       - run: sudo -E env "PATH=$PATH" RFS_TRACER=dual cargo test --release -p rfs-trace
+      # Unprivileged, through the rfs-traced daemon, as on the build machine.
+      - run: |
+          cargo build --release -p rfs-ebpf --bin rfs-traced
+          sudo ./target/release/rfs-traced --socket /tmp/rfs-traced.sock &
+          for i in $(seq 50); do [ -S /tmp/rfs-traced.sock ] && break; sleep 0.2; done
+          RFS_TRACER=ebpf RFS_TRACED=/tmp/rfs-traced.sock cargo test --release -p rfs-trace
