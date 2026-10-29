@@ -35,5 +35,5 @@ tail $HOME/.cache/replayfs/log/exec.jsonl  # hit / miss / uncacheable, with reas
 - [docs/plan.md](docs/plan.md): implementation plan (source of truth)
 - [docs/decisions.md](docs/decisions.md): decisions taken, and where M0 deviates from the plan
 - [docs/m0-design.md](docs/m0-design.md): how recording and lookup work, replay-divergence risks, exit-test results
-- [docs/m2-design.md](docs/m2-design.md): M2 eBPF tracer design, replay risks, validation plan (proposal)
+- [docs/m2-design.md](docs/m2-design.md): M2 eBPF tracer (eBPF reads + seccomp-notify writes, rfs-traced daemon, dual mode), replay risks, validation
 - [docs/m0-aosp.md](docs/m0-aosp.md): running the exit test on an AOSP module, and where that deviates from the plan

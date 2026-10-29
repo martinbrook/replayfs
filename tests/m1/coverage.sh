@@ -26,6 +26,8 @@
 #   JOBS     ninja -j (default 4: JVM actions plus the ~8 GB Ninja graph
 #            overrun 15 GB of RAM at -j8)
 #   MIN_FREE_GB  stop a build when free disk drops below this (default 3)
+#   RFS_TRACER   ptrace (default), ebpf or dual (M2, docs/m2-design.md);
+#                RFS_TRACED names the rfs-traced socket if not the default
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 NINJA=${NINJA:-$ROOT/third_party/ninja/out/ninja}
@@ -90,7 +92,8 @@ ACTION_PATH=$TOP/prebuilts/build-tools/path/linux-x86:$TOP/prebuilts/build-tools
 ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR=out ${JDK:+JAVA_HOME="$JDK"}
       TARGET_PRODUCT="$PRODUCT" TARGET_BUILD_VARIANT="${LUNCH##*-}" PYTHONDONTWRITEBYTECODE=1 RFS_STORE="$RFS_STORE" RFS_ROOT="$RFS_ROOT"
       ${RFS_ENV_ALLOW:+RFS_ENV_ALLOW="$RFS_ENV_ALLOW"}
-      ${RFS_HOST_PREFIXES:+RFS_HOST_PREFIXES="$RFS_HOST_PREFIXES"})
+      ${RFS_HOST_PREFIXES:+RFS_HOST_PREFIXES="$RFS_HOST_PREFIXES"}
+      ${RFS_TRACER:+RFS_TRACER="$RFS_TRACER"} ${RFS_TRACED:+RFS_TRACED="$RFS_TRACED"})
 nj() { (cd "$TOP" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
 # See aosp-exit-test.sh: outputs of no-input edges survive cleans (A7).
 # keep.tar lives outside steps/ and is restored at start, so a run killed
@@ -222,5 +225,17 @@ json.dump({"targets": targets, "closure_actions": int(closure), "cacheable_pct":
            "seconds": {"record": rec, "replay": rep, "plain": plain}, "failures": fails},
           open(out, "w"), indent=2)
 PY
+# M2 dual mode: per-action differences between ptrace and eBPF.
+if [ -s "$RFS_STORE/log/dual.jsonl" ]; then
+  python3 -c '
+import json, sys, collections
+n = bad = 0; kinds = collections.Counter()
+for l in open(sys.argv[1]):
+    j = json.loads(l); n += 1
+    if not j["agree"]:
+        bad += 1
+        kinds.update(d["kind"] for d in j["diffs"])
+print(f"   dual: {n} actions, {bad} with differences {dict(kinds)}")' "$RFS_STORE/log/dual.jsonl"
+fi
 echo "results: $WORK/results.json, report: $WORK/coverage.md"
 [ ${#FAILS[@]} = 0 ] && { echo PASS; exit 0; } || { echo "FAIL (${#FAILS[@]})"; exit 1; }

@@ -1,6 +1,8 @@
-# M2: eBPF tracer, design and validation plan
+# M2: eBPF tracer, design and validation
 
-Status: proposal (2026-10-29), waiting for martin's go-ahead. Milestone tag: **M2**.
+Status (2026-10-29): design approved by martin (pre-state via seccomp user
+notification, [decisions.md D4](decisions.md)). Implemented and passing V1 in the
+cloud container; V2 to V4 need the build VM. Milestone tag: **M2**.
 
 Exit criteria (plan section 4): event sets agree with the ptrace tracer on a full
 build; tracing overhead < 10% on a miss-only build.
@@ -10,84 +12,135 @@ build; tracing overhead < 10% on a miss-only build.
 `rfs-trace` observes the filesystem **while the tracee is stopped**: content is
 hashed at `open` return, and the pre-state of anything a syscall is about to
 destroy (in-place write, `unlink`, `rename`, `truncate`, `chmod`) is hashed at
-syscall entry (`lib.rs` "Entry-time pre-state observations"). eBPF cannot stop
-a task and wait for userspace. Everything below follows from that.
+syscall entry. eBPF cannot stop a task and wait for userspace. Everything below
+follows from that.
 
-| Observation | ptrace today | eBPF capture | Exact? |
+| Observation | ptrace | eBPF backend | Exact? |
 |---|---|---|---|
 | Absent (ENOENT/ENOTDIR) | errno at exit | errno at `sys_exit` | yes |
 | Kind (O_PATH/O_DIRECTORY, chdir) | lstat at exit | `i_mode` of the opened file at exit | yes |
-| Stat {kind, size, exec} | lstat at exit | copy the user `stat`/`statx` buffer at exit | yes |
-| Link (readlink) | read tracee buffer | copy user buffer at exit | yes |
-| Dir listing (getdents) | read tracee buffer | copy user buffer at exit (chunked, bounded) | yes |
-| File content | hash at open | **deferred hash** + identity guard (2.3) | guarded |
-| Pre-state of destroyed input | hash at entry | **seccomp user-notif** (2.4) | yes |
+| Stat {kind, size, exec} | lstat at exit | user `stat`/`statx` buffer at exit; `access()`: inode from `fexit/filename_lookup` | yes |
+| Link (readlink) | read tracee buffer | user buffer at exit | yes |
+| Dir listing (getdents) | read tracee buffer | user buffer at exit (up to 32 KB per call, else tainted) | yes |
+| File content | hash at open | hash when the event is processed, checked against size/mtime/ctime the kernel saw at open (2.3) | guarded |
+| Every write-type syscall (pre-state, written paths, `..` resolution, is-a-dir) | ptrace stop | **seccomp user notification**, same code while the task is blocked (2.4) | yes |
 
-## 2. Design
+## 2. Design (as built)
 
 ### 2.1 One state machine, two event sources
-Refactor `rfs-trace` so the current `on_entry`/`on_exit` logic consumes a
-backend-neutral ordered `Op` stream with already-resolved paths. ptrace and eBPF
-are just two producers. Policy (`was_written`, `replace`, self-written listings,
-taints, `rfs-exec/policy.rs`) is shared code, so agreement on policy is by
-construction and any diff comes from capture alone. Output stays `Trace`. **Done** (`crates/rfs-trace/src/state.rs`): `State` takes
-every filesystem fact as an argument; golden traces in
-`crates/rfs-trace/tests/golden/` pin the ptrace behaviour and become the eBPF
-agreement test.
+`crates/rfs-trace/src/state.rs`: `State` takes every filesystem fact as an
+argument and never looks at the filesystem while the action runs. The ptrace
+backend (`lib.rs`) and the eBPF backend (`ebpf.rs`) both drive the same
+`Tracer` (`on_entry`/`on_exit`/`on_exec`), so policy is shared code and a
+difference between their traces can only come from capture.
 
-### 2.2 Kernel side (new crate `rfs-ebpf`, libbpf-rs + CO-RE C program)
-- Hooks: `tp_btf/sys_enter` + `tp_btf/sys_exit` filtered to the same syscall set
-  as `seccomp.rs`, plus `sched_process_fork`/`exec`/`exit`.
-- Scoping: an **action-id map keyed by tgid/tid, inherited on fork** from the
-  action's root pid. Not cgroups (see C1).
-- Paths: raw user string + dirfd at entry. For relative or dirfd-based paths,
-  the base dir is resolved in BPF by walking dentry + `struct mount` (so the
-  bind mount `/home/vgrade/aosp` comes out as that, not `/srv/rfs/aosp`), cached
-  per (action, dentry ptr, ino) so the walk is not paid on every syscall.
-- Transport: one ringbuf, a root daemon `rfs-traced` demuxes by action id to
-  each `rfs-exec` over a unix socket. Per-action drop counter: a failed
-  `bpf_ringbuf_reserve` or a truncated buffer copy makes the action uncacheable.
+### 2.2 Kernel side: `crates/rfs-ebpf`
+- `src/bpf/rfs.bpf.c`, compiled with clang to BPF with BTF, loaded with **aya**
+  (pure Rust; it applies the CO-RE relocations itself). No libbpf, libelf or
+  bpftool is needed on the build or target machine; `src/bpf/vmlinux.h` declares
+  only the fields we read. Deviation from this doc's first draft (libbpf-rs):
+  libbpf-sys needs libelf-dev or autotools, and installing packages on the VM
+  changes `/etc/ld.so.cache`, a host input of every action.
+- Hooks: `tp_btf/sys_enter`, `tp_btf/sys_exit`, `sched_process_fork/exit/exec`;
+  optional `fexit/filename_lookup` (inode for `access()`) and
+  `fexit/do_open_execat` (files execve opens). The cloud sandbox refuses fexit
+  (EPERM); userspace then observes those paths itself, like ptrace at syscall
+  exit, only later.
+- Scoping: `tracked` map tgid -> action id, set for the root by userspace and
+  inherited in `sched_process_fork`. Not cgroups (C1).
+- Paths: the user string at entry plus the base directory (cwd or dirfd) walked
+  from dentries and `struct mount` in the kernel, so bind mounts come out as the
+  process sees them. A string not resident at entry (non-sleepable BPF can't
+  fault it in) is re-read at exit, or for a successful execve taken from the
+  kernel's copy in `sched_process_exec`.
+- Transport: one 64 MB ring buffer. Every record that can't be delivered is
+  counted per action (`lost`), which taints the action.
+- `rfs-traced` (`src/bin/rfs-traced.rs`, `src/remote.rs`): one root daemon
+  holds the programs; each `rfs-exec` connects over `/run/rfs-traced.sock`
+  (or `RFS_TRACED`) and stays unprivileged. A session may only trace the
+  caller's own child with the same uid. Without the daemon, `rfs-exec` loads
+  the programs itself (root only; one copy per action, so tests only).
 
-### 2.3 Deferred content hashing
-At `open` exit BPF records (dev, ino, size, ctime, **i_version**). Userspace
-hashes in a worker pool as soon as the event arrives and re-checks the identity
-after hashing; a mismatch that is not explained by the action's own later write
-marks the action uncacheable. `i_version` (XFS keeps it always) is used because
-ctime on 6.12 is coarse-grained: a write inside the same tick doesn't change it.
+### 2.3 Content hashes
+At `open` exit BPF records the inode's size, mtime and ctime (ns). Userspace
+hashes the path when it processes the event and compares `stat` afterwards; a
+difference taints the action. The action's own later writes can't cause a
+false hash: every write-type syscall stops in seccomp (2.4), and the supervisor
+processes all earlier events before letting it continue. The remaining window is
+another process changing an input while the action runs, which ptrace has too
+(between open and read), only shorter. `i_version` is captured but not compared:
+userspace can't read it back.
 
-### 2.4 Pre-state via seccomp user notification
-A small seccomp filter (no ptrace) returns `SECCOMP_RET_USER_NOTIF` only for
-destructive ops: `unlink*`, `rmdir`, `rename*`, `truncate`, `chmod/chown/utimes/
-xattr` by path, and every `open*` with a write access mode. `rfs-exec` drains
-the ringbuf, does the same entry-time observation ptrace does today (for
-`O_TRUNC` opens and rename destinations: waits for the deferred hash of an
-earlier read of that path, if one is pending), and replies
-`SECCOMP_USER_NOTIF_FLAG_CONTINUE`. Read-only opens never notify, so the cost is
-one round trip per destructive op, not per syscall.
+### 2.4 Writes via seccomp user notification
+`seccomp::notify_filter()` returns `SECCOMP_RET_USER_NOTIF` for every
+syscall in `rfs_ebpf::NOTIFY` (create, remove, rename, link, chmod/chown,
+truncate, utimes, xattr by path, `creat`, `openat2`), for `open`/`openat` with
+`O_WRONLY|O_RDWR|O_CREAT|O_TRUNC`, and for foreign ABIs. The supervisor syncs the
+event stream (a barrier through the collector), runs the ptrace backend's
+`on_entry` while the task is blocked, and answers `CONTINUE`; the return value
+arrives as an exit record and goes to `on_exit`. Read-only opens and stats never
+stop.
 
-## 3. What could make a replayed output differ (replay-correctness risks)
+## 3. What could make a replayed output differ
 
 | # | Risk | Effect | Mitigation |
 |---|---|---|---|
-| E1 | Lost event (ringbuf full, buffer copy truncated, syscall outside the set) | missing input, stale hit | per-action drop/truncation counter -> uncacheable; same syscall set as ptrace; dual-mode diff (4.2) |
-| E2 | Process leaves the tracked tree | missing input | fork inheritance can't be escaped by cgroup moves; IPC to an outside daemon is already a taint (UnixConnect) |
-| E3 | Deferred hash sees a later state | wrong input hash | i_version + ino guard -> uncacheable |
-| E4 | BPF path walk disagrees with `/proc` readlink (bind mounts, deleted dirs, chroot) | input recorded under wrong path | dual-mode diff; chroot/namespace ops stay a taint |
-| E5 | Pre-state notif not delivered (filter missing in a process) | in-place-modified input recorded wrong | filter installed before exec with NO_NEW_PRIVS, inherited by every descendant; startup self-test |
-| E6 | Cross-thread ordering in the ringbuf | written-before-read decisions differ | same race exists in ptrace (stop order); within a thread order is exact |
+| E1 | Lost record (ring full, oversized getdents) | missing input, stale hit | per-action `lost` counter and truncation flags taint the action (`tests/lost.rs`, 4 KB ring) |
+| E2 | Process leaves the tracked tree | missing input | fork inheritance, not cgroups; IPC to an outside daemon is already a taint |
+| E3 | Hash taken after an external change | wrong input hash | size/mtime/ctime check, taint |
+| E4 | Kernel path walk differs from `/proc` readlink (bind mounts, deleted dirs) | input under a wrong path | dual mode (V2) compares them on every action |
+| E5 | A process without the notify filter | writes unobserved | installed before exec with NO_NEW_PRIVS, inherited by every descendant. A tool that installs its own seccomp **listener** gets EBUSY and fails loudly (none known in AOSP; nsjail doesn't) |
+| E6 | Cross-thread ordering | written-before-read decisions differ | same race as ptrace; within a thread order is exact |
 | E7 | io_uring / handle-based opens | invisible I/O | taint, unchanged |
-| E8 | Facts ptrace reads live during the stop besides observations: kernel-resolved paths for `..` reads and for every written path's parent, "is this a dir" after mkdir/rename, and the `#!`/`PT_INTERP` loader of an exec | self-written read taken as an input or vice versa; missed loader | captured in the kernel: dentry walk of the opened file / VFS-hook dentries (`vfs_unlink`, `vfs_rename`, `vfs_mkdir`), `i_mode`, and kernel-internal opens during execve (LSM `file_open`); covered by the golden scenarios |
+| E8 | Failed lookups with errno other than ENOENT/ENOTDIR, `access()` without fexit | observed when processed, not at the syscall | rare; dual mode measures it |
 
-## 4. Validation plan
+## 4. Validation
 
-1. **V1 unit (cloud container; BPF loads here, checked):** run `crates/rfs-trace/tests/trace.rs` against both backends, plus targeted tests for each row of the table in 1 and E1 to E5 (fault injection: 4 KB ringbuf must give uncacheable, never a silent hit).
-2. **V2 dual mode (VM):** `RFS_TRACER=dual` attaches ptrace and eBPF to the **same execution** and diffs the normalized `Trace` per action, so there's no run-to-run noise. In dual mode, pre-state comes from ptrace (seccomp gives `USER_NOTIF` priority over `TRACE`, so both can't be active at once); 2.4 is covered by V1 and V3. Order: M0 CMake project, libbase closure (6k actions), full droid record. **Pass: 0 reads ptrace saw that eBPF missed**; any eBPF-only read is explained.
-3. **V3 replay (VM):** eBPF-only full-droid record, then replay with coverage.sh: all outputs bit-identical, hits >= run 6 (99.64%), and the same miss classes.
-4. **V4 overhead (VM):** plain vs ptrace vs eBPF record on the libbase closure and framework-minus-apex (9.3k), 3 runs each. Full droid: one eBPF record against run 6's ptrace record (25,907 s). A plain full-droid baseline on XFS is still missing; it costs about 7 h if you want the < 10% claim on the full build.
+1. **V1 (cloud container), done:**
+   - `crates/rfs-trace/tests/scenarios.rs`: 8 golden scenarios (open modes,
+     stat/access/readlink, listings incl. a 2000-entry partial one, removes/
+     renames/links/exchange, self-written and `..` paths, exec + interpreters,
+     network/namespace taints, threads + fork). With `RFS_TRACER=ebpf` each
+     scenario also runs under ptrace and the **whole** traces (loader, libc,
+     locale, /proc reads) must be identical: 0 differences over repeated runs.
+     With `RFS_TRACER=dual`: 0 differences.
+   - `tests/trace.rs` under eBPF, including 200 runs of 16 threads racing
+     exit_group.
+   - `tests/m0/exit-test.sh` passes with `RFS_TRACER=ebpf` (all 6 steps), and
+     with `RFS_TRACER=dual`: 16 traced actions, 0 differences.
+   - Unprivileged `rfs-exec` (user nobody) records and replays through
+     `rfs-traced`.
+2. **V2 dual mode (VM):** `RFS_TRACER=dual` records with ptrace and appends
+   each action's differences to `<store>/log/dual.jsonl`. Order: libbase
+   closure, then full droid record. **Pass: 0 reads ptrace saw that eBPF
+   missed**; any eBPF-only read explained.
+3. **V3 replay (VM):** eBPF-only full-droid record, then replay with
+   coverage.sh: all outputs bit-identical, hits >= run 6 (99.64%), same miss
+   classes.
+4. **V4 overhead (VM):** plain vs ptrace vs eBPF record on the libbase closure
+   and framework-minus-apex, 3 runs each; full droid eBPF record against run 6
+   (25,907 s). A plain full-droid baseline on XFS doesn't exist yet (~7 h).
+
+### Running it on the VM
+```sh
+cd ~/replayfs && git fetch && git checkout claude/project-thread-gyjmyo
+# clang for -target bpf: the system one, or AOSP's prebuilt
+CLANG=$(ls -d ~/aosp/prebuilts/clang/host/linux-x86/clang-r*/bin/clang | tail -1) \
+  cargo build --release -p rfs-exec -p rfs-ebpf
+sudo ./target/release/rfs-traced &          # root: loads the BPF programs
+RFS_TRACER=dual  tests/m1/coverage.sh ...   # V2; then RFS_TRACER=ebpf for V3/V4
+jq -c 'select(.agree|not)' $WORK/store/log/dual.jsonl | head
+```
 
 ## 5. Contradictions with the plan (flagged)
 
-- **C1:** the plan says filter by cgroup id. This proposal scopes by pid tree (fork inheritance), like ptrace. nsjail and other tools can move processes out of our cgroup, and the cgroup filter would then lose their reads silently.
-- **C2:** the plan names LSM hooks (`file_open`, `inode_getattr`, ...). LSM doesn't see negative lookups and only gives resolved paths, not the path as called, which the record keys need. This proposal uses syscall tracepoints.
-- **C3:** the production tracer is eBPF **plus** a seccomp user-notif filter for pre-state, not eBPF alone. The pure-eBPF alternative is "a destructive op on an earlier-read, not-yet-hashed path makes the action uncacheable". I can measure how often that happens from run 6's records first.
-- **C4:** privileges (plan risk 7): `rfs-traced` runs as root on the VM. That needs your OK when it gets there.
+- **C1:** the plan says filter by cgroup id. We scope by pid tree (fork
+  inheritance), like ptrace: nsjail and other tools can move processes out of a
+  cgroup, and a cgroup filter would then lose their reads silently.
+- **C2:** the plan names LSM hooks (`file_open`, `inode_getattr`, ...). LSM
+  doesn't see negative lookups and gives resolved paths, not the path as called,
+  which the record keys need. We use syscall tracepoints.
+- **C3:** the production tracer is eBPF **plus** a seccomp user-notification
+  filter for writes, not eBPF alone (D4, decided by martin).
+- **C4:** privileges (plan risk 7): `rfs-traced` runs as root. Starting it on
+  the VM needs martin's OK.
