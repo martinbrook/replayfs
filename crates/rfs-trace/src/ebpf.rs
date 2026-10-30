@@ -94,6 +94,17 @@ struct Pending {
     family: u16,
 }
 
+/// A JVM's `/tmp/hsperfdata_<user>/<pid>`: rewritten through mmap the whole
+/// time the JVM runs, so it always changes between open and hashing. The
+/// policy drops it from every record (rfs-exec `is_hsperfdata`).
+fn jvm_perf_data(p: &Path) -> bool {
+    p.strip_prefix("/tmp")
+        .ok()
+        .and_then(|r| r.components().next())
+        .and_then(|c| c.as_os_str().to_str())
+        .is_some_and(|n| n.starts_with("hsperfdata_"))
+}
+
 /// The path pointer of a `Class::Read` syscall (rfs.bpf.c `path_arg`).
 #[allow(non_upper_case_globals)]
 fn path_ptr(nr: i64, a: &[u64; 6]) -> Option<u64> {
@@ -633,7 +644,7 @@ impl<'a> Backend<'a> {
                     } else {
                         let o = observe::observe_file(&path, follow, self.t.hc);
                         if let (Ok(Observation::File { .. }), Some(f)) = (&o, facts) {
-                            if !same_file(&path, follow, &f) {
+                            if !same_file(&path, follow, &f) && !jvm_perf_data(&path) {
                                 self.t.taint(
                                     TaintKind::Unobservable,
                                     format!("{}: changed between open and hashing", path.display()),

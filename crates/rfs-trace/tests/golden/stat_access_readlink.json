@@ -52,6 +52,14 @@
     {
       "follow": true,
       "obs": {
+        "hash": "d961b78d07d306768e86db622d03662aa988ab11991d7617a706111310d1adca",
+        "t": "file"
+      },
+      "path": "$T/pathfile"
+    },
+    {
+      "follow": true,
+      "obs": {
         "t": "absent"
       },
       "path": "$T/dangling"

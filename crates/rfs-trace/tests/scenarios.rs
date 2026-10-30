@@ -217,7 +217,7 @@ fn stat_access_readlink() {
     check(
         "stat_access_readlink",
         |d| {
-            files(d, &[("f", "12345")]);
+            files(d, &[("f", "12345"), ("pathfile", "f\0")]);
             symlink("f", d.join("l")).unwrap();
             symlink("nowhere", d.join("dangling")).unwrap();
         },
@@ -239,6 +239,12 @@ except FileNotFoundError: pass
 import ctypes
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall(332, 0, None, 0x1000, 0x7ff, ctypes.create_string_buffer(256))
+# A relative path in a page not yet mapped at the syscall (BPF can't fault
+# it in): read again at exit, against the base dir walked at entry.
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+addr = libc.mmap(None, 4096, 1, 2, os.open('pathfile', os.O_RDONLY), 0)
+libc.access(ctypes.c_void_p(addr), 0)
 ",
             )
         },

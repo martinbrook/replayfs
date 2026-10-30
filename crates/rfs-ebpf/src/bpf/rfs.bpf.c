@@ -377,7 +377,10 @@ int BPF_PROG(sys_enter, struct pt_regs *regs, long id)
 			n = 0, e->path_fault = 1, in.fault = 1;
 		e->path_len = n;
 		off += n;
-		if (n > 0 && relative(upath)) {
+		/* A string that faulted is read again at exit; its base dir
+		 * can't wait (cwd may change), so walk it now in case the
+		 * path turns out relative. */
+		if (n > 0 ? relative(upath) : upath != 0) {
 			e->base_off = off;
 			off = walk_base(s->b, off, dirfd, &e->base_complete);
 			e->base_len = off - e->base_off;
