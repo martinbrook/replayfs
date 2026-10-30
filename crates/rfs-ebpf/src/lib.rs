@@ -242,10 +242,11 @@ impl Collector {
         });
         let lookup_facts = fexit.contains(&"lookup_exit");
         let exec_facts = fexit.contains(&"open_exec_exit");
+        let pos = Positions::map(ring.as_raw_fd())?;
         let r = inner.clone();
         std::thread::Builder::new()
             .name("rfs-ebpf-reader".into())
-            .spawn(move || reader(r, ring))?;
+            .spawn(move || reader(r, ring, pos))?;
         Ok(Collector {
             inner,
             lookup_facts,
@@ -287,9 +288,60 @@ impl Collector {
     }
 }
 
-fn reader(inner: Arc<Inner>, mut ring: RingBuf<MapData>) {
+/// The ring's producer and consumer positions, from read-only mappings of
+/// its control pages (the kernel allows these next to the reader's own).
+struct Positions {
+    consumer: *const AtomicU64,
+    producer: *const AtomicU64,
+}
+
+// Read-only views of kernel-shared pages, read atomically: safe to move to
+// the reader thread.
+unsafe impl Send for Positions {}
+
+impl Positions {
+    fn map(ring_fd: RawFd) -> Result<Positions> {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let map = |off: usize| -> Result<*const AtomicU64> {
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    page,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    ring_fd,
+                    off as libc::off_t,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(anyhow!(
+                    "mapping ring buffer positions: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(p as *const AtomicU64)
+        };
+        Ok(Positions {
+            consumer: map(0)?,
+            producer: map(page)?,
+        })
+    }
+
+    fn consumer(&self) -> u64 {
+        unsafe { (*self.consumer).load(Ordering::Acquire) }
+    }
+
+    fn producer(&self) -> u64 {
+        unsafe { (*self.producer).load(Ordering::Acquire) }
+    }
+}
+
+fn reader(inner: Arc<Inner>, mut ring: RingBuf<MapData>, pos: Positions) {
     let ring_fd = ring.as_raw_fd();
     let kick = inner.kick.as_raw_fd();
+    // Sync requests waiting for the consumer to pass the producer position
+    // seen when they were taken: (action, seq, position).
+    let mut waiting: Vec<(u64, u64, u64)> = Vec::new();
     loop {
         let mut fds = [
             libc::pollfd {
@@ -303,11 +355,19 @@ fn reader(inner: Arc<Inner>, mut ring: RingBuf<MapData>) {
                 revents: 0,
             },
         ];
-        unsafe { libc::poll(fds.as_mut_ptr(), 2, 50) };
+        unsafe { libc::poll(fds.as_mut_ptr(), 2, if waiting.is_empty() { 50 } else { 1 }) };
         drain(kick);
-        // Take the sync requests before draining: a request is answered only
-        // by a drain that started after it was made.
-        let syncs = std::mem::take(&mut *inner.syncs.lock().unwrap());
+        // Take the sync requests before draining, with the producer position
+        // at that moment: every record reserved before the request ends at or
+        // below it. A drain can stop early at a record another CPU has
+        // reserved but not yet committed (it reads as busy), so a request is
+        // answered only once the consumer has passed that position.
+        let target = pos.producer();
+        waiting.extend(
+            std::mem::take(&mut *inner.syncs.lock().unwrap())
+                .into_iter()
+                .map(|(a, s)| (a, s, target)),
+        );
         let mut woken: Vec<u64> = Vec::new();
         {
             let subs = inner.subs.lock().unwrap();
@@ -321,14 +381,19 @@ fn reader(inner: Arc<Inner>, mut ring: RingBuf<MapData>) {
                     woken.push(action);
                 }
             }
-            for (action, seq) in syncs {
+            let consumed = pos.consumer();
+            waiting.retain(|&(action, seq, target)| {
+                if consumed < target {
+                    return true;
+                }
                 if let Some(sub) = subs.get(&action) {
                     let _ = sub.tx.send(Msg::Barrier(seq));
                     if !woken.contains(&action) {
                         woken.push(action);
                     }
                 }
-            }
+                false
+            });
             for a in woken {
                 if let Some(sub) = subs.get(&a) {
                     poke(sub.wake.as_raw_fd());

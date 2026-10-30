@@ -407,6 +407,14 @@ impl<'a> Backend<'a> {
                         self.t.on_exit(Pid::from_raw(tid), op, ret);
                         return;
                     }
+                    // An earlier syscall's exit arriving after this thread
+                    // stopped for a write: the sync missed a record, so the
+                    // order of this action's reads and writes is unknown.
+                    self.writes.insert(tid, (wnr, op));
+                    self.t.taint(
+                        TaintKind::Unobservable,
+                        format!("syscall {nr} exit after the stop for syscall {wnr}"),
+                    );
                 }
                 if let Some(mut p) = self.reads.remove(&tid) {
                     if p.nr == nr {

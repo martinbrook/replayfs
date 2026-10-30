@@ -92,6 +92,7 @@ stop.
 | E5 | A process without the notify filter | writes unobserved | installed before exec with NO_NEW_PRIVS, inherited by every descendant. A tool that installs its own seccomp **listener** gets EBUSY and fails loudly (none known in AOSP; nsjail doesn't) |
 | E6 | Cross-thread ordering | written-before-read decisions differ | same race as ptrace; within a thread order is exact |
 | E7 | io_uring / handle-based opens | invisible I/O | taint, unchanged |
+| E9 | Sync barrier answered while another CPU holds a reserved, uncommitted ring record (the drain stops at it) | a write processed before its thread's earlier reads: an input taken for the action's own output, or the write lost (seen once in the full-droid dual run) | barrier waits until the consumer passes the producer position taken with the request; an exit that arrives after its thread's write stop taints the action |
 | E8 | Failed lookups with errno other than ENOENT/ENOTDIR, `access()` without fexit | observed when processed, not at the syscall | rare; dual mode measures it |
 
 ## 4. Validation
