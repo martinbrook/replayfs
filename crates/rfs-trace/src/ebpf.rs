@@ -626,6 +626,10 @@ impl<'a> Backend<'a> {
                             None => observe::observe_kind(&path, follow),
                         };
                         self.obs(&path, follow, o, walked.as_deref());
+                    } else if self.t.st.was_written(&path, &self.real(&path, walked.as_deref())) {
+                        // Its own output (aidl's mkstemp .d file, read back
+                        // and renamed): not an input, so not hashed. Hashing
+                        // it now could see a later rename and taint for nothing.
                     } else {
                         let o = observe::observe_file(&path, follow, self.t.hc);
                         if let (Ok(Observation::File { .. }), Some(f)) = (&o, facts) {

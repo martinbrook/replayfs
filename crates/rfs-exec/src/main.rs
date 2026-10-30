@@ -233,6 +233,19 @@ impl Ctx {
 
     /// `<store>/log/dual.jsonl`: one line per action, `diffs` empty when the
     /// two tracers agreed.
+    /// `t` without the reads and writes the policy drops (the JVM's
+    /// hsperfdata, the action's own /proc, ...): they never reach a record,
+    /// so differences in them don't matter to dual mode.
+    fn recorded_part(&self, t: &rfs_trace::Trace) -> rfs_trace::Trace {
+        let mut t = t.clone();
+        t.reads
+            .retain(|r| self.policy.classify_read(&r.path, &r.obs, &t.pids) != Class::Drop);
+        let pids = t.pids.clone();
+        t.written
+            .retain(|w| self.policy.classify_write(w, &pids) != Class::Drop);
+        t
+    }
+
     fn log_dual(&self, diffs: &[(String, String)]) {
         let v = json!({
             "key0": self.key0,
@@ -408,7 +421,7 @@ impl Ctx {
             // M2 validation: record with ptrace, log every difference the
             // eBPF backend saw on the same execution.
             rfs_trace::Backend::Dual => rfs_trace::trace_dual(&cmd, &self.store.hashes).map(|(p, e)| {
-                self.log_dual(&rfs_trace::diff(&p, &e));
+                self.log_dual(&rfs_trace::diff(&self.recorded_part(&p), &self.recorded_part(&e)));
                 p
             }),
             b => rfs_trace::trace_with(b, &cmd, &self.store.hashes),

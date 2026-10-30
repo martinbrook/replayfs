@@ -18,15 +18,26 @@
         "t": "file"
       },
       "path": "$T/lib64/../in.txt"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "t": "absent"
+      },
+      "path": "$T/.x.d.tmp"
     }
   ],
-  "renamed_to": [],
+  "renamed_to": [
+    "$T/x.d"
+  ],
   "taints": [],
   "written": [
     "$T/scratch",
     "$T/scratch/bin",
     "$T/scratch/bin/tool",
     "$T/tmp.o",
-    "$T/gen.d"
+    "$T/gen.d",
+    "$T/.x.d.tmp",
+    "$T/x.d"
   ]
 }

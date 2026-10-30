@@ -330,6 +330,12 @@ open('tmp.o', 'w').write('o'); open('tmp.o').read()
 try: open('gen.d')
 except FileNotFoundError: pass
 open('gen.d', 'w').close()
+# aidl: its own temp file opened again read-only, then grown with write(),
+# which doesn't stop: eBPF must not hash it as an input.
+w = os.open('.x.d.tmp', os.O_RDWR | os.O_CREAT, 0o644)
+r = os.open('.x.d.tmp', os.O_RDONLY)
+os.write(w, b'd' * 4096); os.close(w); os.close(r)
+os.rename('.x.d.tmp', 'x.d')
 ",
             )
         },

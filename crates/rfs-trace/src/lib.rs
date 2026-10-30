@@ -92,7 +92,7 @@ pub struct Taint {
     pub detail: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Trace {
     pub exit: Exit,
     pub reads: Vec<Read>,

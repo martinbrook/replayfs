@@ -132,13 +132,15 @@ clean() {
   restore_keep
   trap - INT TERM
 }
-# Run a build, stopping it if free disk on TOP's filesystem falls below
-# MIN_FREE_GB (the store grows by about the size of the outputs).
+# Run a build, stopping it if free disk on the filesystem of TOP, OUT_DIR or
+# the store falls below MIN_FREE_GB (the store grows by about the size of the
+# outputs; OUT_DIR and WORK may be on another disk than TOP).
+min_free_gb() { df -BG --output=avail "$TOP" "$TOP/$OUT_DIR" "$WORK" | tail -n +2 | tr -dc '0-9\n' | sort -n | head -1; }
 guarded() {
   local out=$1; shift
   "$@" > "$out" 2>&1 & local pid=$!
   while kill -0 "$pid" 2>/dev/null; do
-    if [ "$(df -BG --output=avail "$TOP" | tail -1 | tr -dc 0-9)" -lt "$MIN_FREE_GB" ]; then
+    if [ "$(min_free_gb)" -lt "$MIN_FREE_GB" ]; then
       echo "disk below ${MIN_FREE_GB}G free: stopping build" | tee -a "$out" >&2
       pkill -TERM -P "$pid"; kill -TERM "$pid"; wait "$pid"; return 3
     fi
@@ -156,7 +158,7 @@ echo "== preflight"
 nj -t commands "${TGT[@]}" | wc -l > "$S/closure.count"
 pass "$(cat "$S/closure.count") actions in the closure of ${TGT[*]}"
 keep_noinput
-disk "$TOP"
+disk "$WORK"
 
 echo "== 1. clean build with rfs-exec (record)"
 clean; m=$(mark); t0=$(now)
@@ -175,7 +177,7 @@ $PYLOG hash "$TOP" "$S/outputs.list" > "$S/record.sha"
 # On a fresh out/ the preflight finds none of the no-input outputs, so the
 # next clean would delete them for good (A7). The record build made them.
 if [ ! -s "$K.list" ]; then echo "== keep no-input outputs made by the record build"; keep_noinput; fi
-disk "$TOP"
+disk "$WORK"
 
 if [ "${REPLAY:-1}" = 1 ]; then
   echo "== 2. clean rebuild with rfs-exec (replay)"
@@ -221,7 +223,7 @@ if [ "${PLAIN:-0}" = 1 ]; then
   [ -s "$S/plain.diff" ] && fail "$(wc -l < "$S/plain.diff") recorded outputs differ from the plain build ($S/plain.diff; check for nondeterminism before blaming replay)" \
     || pass "recorded outputs equal the plain build (${TIME[plain]}s)"
 fi
-disk "$TOP"
+disk "$WORK"
 
 python3 -I - "$WORK/results.json" "${TGT[*]}" "$(cat "$S/closure.count")" "$PCT" "${TIME[record]:-}" "${TIME[replay]:-}" "${TIME[plain]:-}" "${FAILS[@]}" <<'PY'
 import json, sys
