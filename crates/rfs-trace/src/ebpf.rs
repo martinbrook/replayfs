@@ -94,6 +94,19 @@ struct Pending {
     family: u16,
 }
 
+/// The path pointer of a `Class::Read` syscall (rfs.bpf.c `path_arg`).
+#[allow(non_upper_case_globals)]
+fn path_ptr(nr: i64, a: &[u64; 6]) -> Option<u64> {
+    use libc::*;
+    match nr {
+        SYS_open | SYS_stat | SYS_lstat | SYS_access | SYS_readlink | SYS_chdir | SYS_execve => Some(a[0]),
+        SYS_openat | SYS_newfstatat | SYS_statx | SYS_faccessat | SYS_faccessat2 | SYS_readlinkat | SYS_execveat => {
+            Some(a[1])
+        }
+        _ => None,
+    }
+}
+
 pub(crate) struct Backend<'a> {
     t: Tracer<'a>,
     session: Box<dyn Events>,
@@ -523,8 +536,12 @@ impl<'a> Backend<'a> {
             SYS_unshare | SYS_setns | SYS_mount | SYS_umount2 | SYS_chroot | SYS_pivot_root | SYS_open_tree
             | SYS_move_mount | SYS_fsopen | SYS_fsmount => self.t.taint(TaintKind::Namespace, format!("syscall {nr}")),
             _ => {
-                // An empty path is an fd-only operation (fstatat AT_EMPTY_PATH).
-                if path_fault || p.raw.as_ref().is_some_and(|r| !r.is_empty()) {
+                // An empty path is an fd-only operation (fstatat AT_EMPTY_PATH),
+                // and so is a NULL one (statx, Linux 6.11+; else EFAULT and no
+                // access at all): it names no file. Any other unreadable
+                // pointer is re-read at exit.
+                let null = path_fault && path_ptr(nr, &a) == Some(0);
+                if (path_fault && !null) || p.raw.as_ref().is_some_and(|r| !r.is_empty()) {
                     self.reads.insert(tid, p);
                 }
             }

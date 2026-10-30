@@ -234,6 +234,11 @@ try: os.readlink('f')
 except OSError: pass
 try: os.stat('dangling')
 except FileNotFoundError: pass
+# statx(fd, NULL, AT_EMPTY_PATH) (Linux 6.11+; EFAULT before): fd-only, as
+# Rust's std does it. Seen from clippy on AOSP: no path, not unreadable.
+import ctypes
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall(332, 0, None, 0x1000, 0x7ff, ctypes.create_string_buffer(256))
 ",
             )
         },
