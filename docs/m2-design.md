@@ -162,6 +162,27 @@ RFS_TRACER=dual  tests/m1/coverage.sh ...   # V2; then RFS_TRACER=ebpf for V3/V4
 jq -c 'select(.agree|not)' $WORK/store/log/dual.jsonl | head
 ```
 
+### V3 and V4 results (VM, 2026-10-31)
+eBPF-only full droid, binaries at 8f259fb, 64 MB ring, same disk as V2.
+- Record: 99.27% cacheable (219,039 of 220,658), 0 failures, 20,259 s
+  (ptrace run 6: 25,907 s). 1,608 uncacheable actions are lost ring events
+  in heavy C++ bursts (skia, frameworks/native and base, protobuf), all
+  tainted; fixed after the run by a 256 MB ring, a reader at nice -10 and
+  batched delivery (975eea0, 1643492). 0 "path argument unreadable" after
+  8f259fb (Rust std's `statx(fd, "", AT_EMPTY_PATH)` with the "" in a page
+  6.12 never maps).
+- Replay: 215,558 hits, 4,911 misses, 8,029 s. No miss class where eBPF
+  recorded differently from ptrace: harness leftovers from V2's out-m2
+  (javac anno.srcjar/.pc_state, own validation timestamps; fixed in
+  8a986f9), record-time lost events, and the liblog/rlib directory
+  listings V2 also missed. 0 differing outputs from hits; 18 from
+  re-executed nondeterministic actions (kotlinc .pc_state, openwrt and
+  userdata images).
+- V4: plain build 16,763 s, so eBPF record is +20.8% (ptrace about +55%).
+  The plan's < 10% is not met; martin accepted it for M2 (decisions D5).
+- Not rerun yet with the ring fixes: the lost-events share should drop to
+  near 0.
+
 ## 5. Contradictions with the plan (flagged)
 
 - **C1:** the plan says filter by cgroup id. We scope by pid tree (fork
