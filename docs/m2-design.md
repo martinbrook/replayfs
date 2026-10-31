@@ -180,8 +180,13 @@ eBPF-only full droid, binaries at 8f259fb, 64 MB ring, same disk as V2.
   userdata images).
 - V4: plain build 16,763 s, so eBPF record is +20.8% (ptrace about +55%).
   The plan's < 10% is not met; martin accepted it for M2 (decisions D5).
-- Not rerun yet with the ring fixes: the lost-events share should drop to
-  near 0.
+- Ring fixes checked on the burst that overflowed (libskia +
+  libskia_renderengine, 8,208 actions, -j32, new daemon at eaf6662): 100.00%
+  cacheable, 0 lost events, record 1,012 s. Headroom is thin: the reader
+  thread peaked at 91% CPU in skia's heaviest phase. If a full build loses
+  events again, the next step is less work per record on the reader
+  (several readers, or per-CPU rings). Lost events only cost coverage: the
+  action is tainted. The full droid was not rerun with the fixes.
 
 ## 5. Contradictions with the plan (flagged)
 
