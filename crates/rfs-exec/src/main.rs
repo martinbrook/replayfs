@@ -24,12 +24,17 @@
 //! | `RFS_VERBOSE=1`     | print one line per action to stderr |
 //! | `RFS_TRACER`        | `ptrace` (default), `ebpf` or `dual` (M2; see docs/m2-design.md) |
 //! | `RFS_TRACED`        | `rfs-traced` socket (default `/run/rfs-traced.sock` if present) |
+//! | `RFS_SEED_HASHCACHE=1` | seed the hash cache with replayed outputs (M1+, plan risk 8; off by default) |
+//!
+//! Each log line carries a `prof` object (M1+ replay profile): time and
+//! counts per phase, see [`Prof`].
 //!
 //! Every decision is appended to `<store>/log/exec.jsonl`.
 
 mod policy;
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -41,6 +46,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use policy::{normalize, Class, Policy};
+use rfs_store::hashcache::{counters, wait_past, Counters};
 use rfs_store::observe::verify;
 use rfs_store::record::SCHEMA_VERSION;
 use rfs_store::{ActionRecord, Digest, Output, Provenance, Read, Store, Write};
@@ -128,6 +134,70 @@ fn which(prog: &OsStr, path: &OsStr, cwd: &Path) -> Option<PathBuf> {
         .find(|c| fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
+/// Per-action profile (M1+ P1), logged as `prof` in exec.jsonl. Times in
+/// microseconds.
+#[derive(Default)]
+struct Prof {
+    /// key0: hashing argv[0].
+    key0_us: u64,
+    key0_hc: Counters,
+    /// Records under key0: count, JSON bytes read, read+parse time.
+    records: u64,
+    record_bytes: u64,
+    records_us: u64,
+    /// Read checks by "<where>.<observation>", where = out | src | host.
+    verify: BTreeMap<String, (u64, u64)>,
+    /// Hash-cache activity during read checks, by where.
+    verify_hc: BTreeMap<&'static str, Counters>,
+    /// Writing outputs (reflink/copy + rename, dirs, symlinks, deletes),
+    /// stdout/stderr included.
+    replay_us: u64,
+    files: u64,
+    copied: u64,
+    seed_us: u64,
+    seeded: u64,
+}
+
+fn us(t: Instant) -> u64 {
+    t.elapsed().as_micros() as u64
+}
+
+fn hc_json(c: &Counters) -> serde_json::Value {
+    json!({"hit": c.hits, "miss": c.misses, "bytes": c.hashed_bytes,
+           "hash_us": c.hash_ns / 1000, "lookup_us": c.lookup_ns / 1000})
+}
+
+impl Prof {
+    fn to_json(&self) -> serde_json::Value {
+        json!({
+            "key0_us": self.key0_us,
+            "key0_hc": hc_json(&self.key0_hc),
+            "records": self.records,
+            "record_bytes": self.record_bytes,
+            "records_us": self.records_us,
+            "verify": self.verify.iter().map(|(k, (n, t))| (k.clone(), json!([n, t]))).collect::<serde_json::Map<_, _>>(),
+            "verify_hc": self.verify_hc.iter().map(|(k, c)| (k.to_string(), hc_json(c))).collect::<serde_json::Map<_, _>>(),
+            "replay_us": self.replay_us,
+            "files": self.files,
+            "copied": self.copied,
+            "seed_us": self.seed_us,
+            "seeded": self.seeded,
+        })
+    }
+}
+
+fn obs_name(o: &rfs_store::Observation) -> &'static str {
+    use rfs_store::Observation as O;
+    match o {
+        O::Absent => "absent",
+        O::Kind { .. } => "kind",
+        O::Stat { .. } => "stat",
+        O::File { .. } => "file",
+        O::Dir { .. } => "dir",
+        O::Link { .. } => "link",
+    }
+}
+
 struct Ctx {
     args: Args,
     cwd: PathBuf,
@@ -137,6 +207,8 @@ struct Ctx {
     key0: Digest,
     verbose: bool,
     started: Instant,
+    out_dir: PathBuf,
+    prof: RefCell<Prof>,
 }
 
 impl Ctx {
@@ -186,10 +258,22 @@ impl Ctx {
         };
 
         let store = Store::open(&Store::default_root())?;
+        let mut prof = Prof::default();
+        let (t, c0) = (Instant::now(), counters());
         let tool = store
             .hashes
             .hash_file(&prog)
             .with_context(|| format!("hashing {}", prog.display()))?;
+        prof.key0_us = us(t);
+        prof.key0_hc = counters() - c0;
+        let out_dir = normalize(
+            &cwd.join(
+                env.iter()
+                    .find(|(k, _)| k == "OUT_DIR")
+                    .map(|(_, v)| PathBuf::from(v))
+                    .unwrap_or_else(|| "out".into()),
+            ),
+        );
         let key = json!({
             "schema": SCHEMA_VERSION,
             "argv": args.argv.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>(),
@@ -207,6 +291,8 @@ impl Ctx {
             key0,
             verbose: env_flag("RFS_VERBOSE"),
             started: Instant::now(),
+            out_dir,
+            prof: RefCell::new(prof),
         })
     }
 
@@ -219,6 +305,7 @@ impl Ctx {
             "outs": self.args.outs,
             "cwd": self.cwd,
             "ms": self.started.elapsed().as_millis() as u64,
+            "prof": self.prof.borrow().to_json(),
         });
         if let (Some(m), serde_json::Value::Object(e)) = (v.as_object_mut(), extra) {
             m.extend(e);
@@ -261,11 +348,51 @@ impl Ctx {
 
     /// First record under key0 whose reads all still hold, or the first
     /// mismatching path of the newest record (for the log).
+    fn place(&self, p: &Path) -> &'static str {
+        if p.starts_with(&self.out_dir) {
+            "out"
+        } else if self.policy.roots.iter().any(|r| p.starts_with(r)) {
+            "src"
+        } else {
+            "host"
+        }
+    }
+
+    /// `verify` with time and hash-cache activity added to the profile.
+    fn verify_prof(&self, r: &Read, written: &BTreeSet<PathBuf>) -> bool {
+        let place = self.place(&r.path);
+        let (t, c0) = (Instant::now(), counters());
+        let ok = verify(r, &self.store.hashes, written);
+        let dt = us(t);
+        let dc = counters() - c0;
+        let mut p = self.prof.borrow_mut();
+        let e = p.verify.entry(format!("{place}.{}", obs_name(&r.obs))).or_default();
+        e.0 += 1;
+        e.1 += dt;
+        if dc != Counters::default() {
+            let h = p.verify_hc.entry(place).or_default();
+            h.hits += dc.hits;
+            h.misses += dc.misses;
+            h.hashed_bytes += dc.hashed_bytes;
+            h.hash_ns += dc.hash_ns;
+            h.lookup_ns += dc.lookup_ns;
+        }
+        ok
+    }
+
     fn lookup(&self) -> (Option<ActionRecord>, Option<PathBuf>) {
         let mut first_mismatch = None;
-        for rec in self.store.records(&self.key0) {
+        let t = Instant::now();
+        let (recs, bytes) = self.store.records_sized(&self.key0);
+        {
+            let mut p = self.prof.borrow_mut();
+            p.records = recs.len() as u64;
+            p.record_bytes = bytes;
+            p.records_us = us(t);
+        }
+        for rec in recs {
             let written: BTreeSet<PathBuf> = rec.writes.iter().map(|w| w.path.clone()).collect();
-            let bad = rec.reads.iter().find(|r| !verify(r, &self.store.hashes, &written));
+            let bad = rec.reads.iter().find(|r| !self.verify_prof(r, &written));
             let blobs_ok = rec.writes.iter().all(|w| match &w.out {
                 Output::File { blob, .. } => self.store.cas.contains(blob),
                 _ => true,
@@ -281,6 +408,10 @@ impl Ctx {
     }
 
     fn replay(&self, rec: &ActionRecord) -> Result<i32> {
+        let t = Instant::now();
+        let seed = env_flag("RFS_SEED_HASHCACHE");
+        let mut seeds: Vec<(&Path, &Digest)> = Vec::new();
+        let (mut files, mut copied) = (0, 0);
         let umask = unsafe {
             let m = libc::umask(0o022);
             libc::umask(m);
@@ -297,11 +428,18 @@ impl Ctx {
                     Err(_) => {}
                 },
                 Output::Dir => fs::create_dir_all(p)?,
-                Output::File { blob, exec } => self
-                    .store
-                    .cas
-                    .materialize(blob, p, *exec, umask)
-                    .with_context(|| format!("replaying {}", p.display()))?,
+                Output::File { blob, exec } => {
+                    let cloned = self
+                        .store
+                        .cas
+                        .materialize(blob, p, *exec, umask)
+                        .with_context(|| format!("replaying {}", p.display()))?;
+                    files += 1;
+                    copied += u64::from(!cloned);
+                    if seed {
+                        seeds.push((p, blob));
+                    }
+                }
                 Output::Symlink { target } => {
                     if fs::symlink_metadata(p).is_ok() {
                         fs::remove_file(p)?;
@@ -312,6 +450,22 @@ impl Ctx {
         }
         std::io::stdout().write_all(&self.store.cas.read(&rec.stdout)?)?;
         std::io::stderr().write_all(&self.store.cas.read(&rec.stderr)?)?;
+        let mut p = self.prof.borrow_mut();
+        p.replay_us = us(t);
+        p.files = files;
+        p.copied = copied;
+        // Seed only after every write is in its final place: a later write
+        // of the same record (a delete, a rename over it) would change the
+        // file's stat anyway, but this keeps the rule simple.
+        if !seeds.is_empty() {
+            let t = Instant::now();
+            let newest = seeds.iter().filter_map(|(p, d)| self.store.hashes.seed(p, d)).max();
+            if let Some(ct) = newest {
+                wait_past(ct);
+            }
+            p.seed_us = us(t);
+            p.seeded = counters().seeded;
+        }
         Ok(rec.exit_code)
     }
 

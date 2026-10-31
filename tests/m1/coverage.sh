@@ -21,6 +21,12 @@
 #   NINJA    ninja with the NINJA_ACTION_WRAPPER patch
 #   REPLAY   1 (default) runs step 2
 #   PLAIN    1 runs step 3 (default 0: one more full build)
+#   RECORD   0 skips step 1 and keeps WORK's store (M1+ replay profile): a
+#            replay-only run against a finished run's store and steps/. Its
+#            files go to WORK/replay-RUN/ (RUN defaults to the date) so the
+#            first run's are kept. Needs the first run's keep.tar.
+#   RFS_SEED_HASHCACHE=1  rfs-exec seeds the hash cache with replayed
+#            outputs (M1+, plan risk 8)
 #   SKIP_SOONG=1  reuse the Ninja files from a previous run
 #   OUT_DIR  build output dir, relative to TOP (default out); another name
 #            keeps an existing out/ untouched
@@ -79,11 +85,22 @@ for l in open(sys.argv[1]):
 merge_outs "$WORK/steps/record.jsonl"
 merge_outs "$WORK/store/log/exec.jsonl"
 [ -f "$ALL_OUTS" ] && sort -u -o "$ALL_OUTS" "$ALL_OUTS"
-rm -rf "$WORK/store" "$WORK/steps"
-mkdir -p "$WORK/steps"
+RECORD=${RECORD:-1}
+S=$WORK/steps
+if [ "$RECORD" = 1 ]; then
+  rm -rf "$WORK/store" "$WORK/steps"
+  mkdir -p "$WORK/steps"
+  R=$S
+else
+  for f in record.jsonl outputs.list record.sha closure.count; do
+    [ -s "$S/$f" ] || die "RECORD=0 needs $S/$f from a finished run"
+  done
+  [ -d "$WORK/store/ac" ] || die "RECORD=0 needs the store $WORK/store"
+  R=$WORK/replay-${RUN:-$(date +%m%d-%H%M)}
+  mkdir -p "$R"
+fi
 export RFS_STORE=$WORK/store RFS_ROOT=$TOP
 LOG=$RFS_STORE/log/exec.jsonl
-S=$WORK/steps
 
 echo "== 0. soong_ui: generate Ninja files ($LUNCH)"
 if [ "${SKIP_SOONG:-0}" != 1 ]; then
@@ -106,7 +123,8 @@ ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR="$OUT_DIR" ${JDK:+JAVA_HOM
       TARGET_PRODUCT="$PRODUCT" TARGET_BUILD_VARIANT="${LUNCH##*-}" PYTHONDONTWRITEBYTECODE=1 RFS_STORE="$RFS_STORE" RFS_ROOT="$RFS_ROOT"
       ${RFS_ENV_ALLOW:+RFS_ENV_ALLOW="$RFS_ENV_ALLOW"}
       ${RFS_HOST_PREFIXES:+RFS_HOST_PREFIXES="$RFS_HOST_PREFIXES"}
-      ${RFS_TRACER:+RFS_TRACER="$RFS_TRACER"} ${RFS_TRACED:+RFS_TRACED="$RFS_TRACED"})
+      ${RFS_TRACER:+RFS_TRACER="$RFS_TRACER"} ${RFS_TRACED:+RFS_TRACED="$RFS_TRACED"}
+      ${RFS_SEED_HASHCACHE:+RFS_SEED_HASHCACHE="$RFS_SEED_HASHCACHE"})
 nj() { (cd "$TOP" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
 # See aosp-exit-test.sh: outputs of no-input edges survive cleans (A7).
 # keep.tar lives outside steps/ and is restored at start, so a run killed
@@ -159,9 +177,25 @@ guarded() {
 wrapped() { guarded "$S/$1.ninja.out" bash -c 'cd "$0" && exec env -i "${@}"' "$TOP" "${ENVV[@]}" NINJA_ACTION_WRAPPER="$RFS_EXEC" "$NINJA" -j"$JOBS" -f "$NINJA_FILE" "${TGT[@]}"; }
 plain() { guarded "$S/$1.ninja.out" bash -c 'cd "$0" && exec env -i "${@}"' "$TOP" "${ENVV[@]}" "$NINJA" -j"$JOBS" -f "$NINJA_FILE" "${TGT[@]}"; }
 mark() { [ -f "$LOG" ] && wc -l < "$LOG" || echo 0; }
-cut_log() { $PYLOG slice "$LOG" "$2" "$(mark)" > "$S/$1.jsonl"; }
+cut_log() { $PYLOG slice "$LOG" "$2" "$(mark)" > "${3:-$S}/$1.jsonl"; }
+# Disk and pressure every 10 s for the replay profile: ts, reads,
+# sectors read, writes, sectors written (all vd*/sd*/nvme disks),
+# io some/full avg10, page cache KB.
+sample_io() {
+  echo "# ts reads rsect writes wsect io_some io_full cached_kb" > "$1"
+  while :; do
+    awk -v ts="$(date +%s)" '
+      FILENAME == "/proc/diskstats" && $3 ~ /^(vd[a-z]+|sd[a-z]+|nvme[0-9]+n[0-9]+)$/ { r += $4; rs += $6; w += $8; ws += $10 }
+      FILENAME == "/proc/pressure/io" { split($2, a, "="); if ($1 == "some") s = a[2]; else f = a[2] }
+      FILENAME == "/proc/meminfo" && $1 == "Cached:" { c = $2 }
+      END { printf "%s\t%d\t%d\t%d\t%d\t%s\t%s\t%d\n", ts, r, rs, w, ws, s, f, c }' \
+      /proc/diskstats /proc/pressure/io /proc/meminfo >> "$1"
+    sleep 10
+  done
+}
 declare -A TIME
 
+if [ "$RECORD" = 1 ]; then
 echo "== preflight"
 nj -t commands "${TGT[@]}" | wc -l > "$S/closure.count"
 pass "$(cat "$S/closure.count") actions in the closure of ${TGT[*]}"
@@ -186,16 +220,25 @@ $PYLOG hash "$TOP" "$S/outputs.list" > "$S/record.sha"
 # next clean would delete them for good (A7). The record build made them.
 if [ ! -s "$K.list" ]; then echo "== keep no-input outputs made by the record build"; keep_noinput; fi
 disk "$WORK"
+else
+  [ -s "$K.list" ] && [ -f "$K.tar" ] || die "RECORD=0 needs $K.list and $K.tar from the first run"
+  PCT=$(head -1 "$WORK/coverage.md" | sed -E 's/^# Coverage: ([0-9.]+)%.*/\1/')
+  echo "== 1. skipped (RECORD=0): replaying against $RFS_STORE, results in $R"
+fi
 
 if [ "${REPLAY:-1}" = 1 ]; then
   echo "== 2. clean rebuild with rfs-exec (replay)"
   clean; m=$(mark); t0=$(now)
-  wrapped replay || fail "replay build failed (see $S/replay.ninja.out)"
-  TIME[replay]=$(secs "$t0" "$(now)"); cut_log replay "$m"
-  $PYLOG summary "$S/replay.jsonl"
+  sample_io "$R/io.tsv" & SAMPLER=$!
+  S=$R wrapped replay || fail "replay build failed (see $R/replay.ninja.out)"
+  kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null
+  TIME[replay]=$(secs "$t0" "$(now)"); cut_log replay "$m" "$R"
+  $PYLOG summary "$R/replay.jsonl"
+  python3 -I "$ROOT/tests/m1/replay-profile.py" "$R/replay.jsonl" --jobs "$JOBS" --wall "${TIME[replay]}" --io "$R/io.tsv" > "$R/profile.md"
+  echo "   profile: $R/profile.md"; sed -n 3,4p "$R/profile.md"
   REC=$(wc -l < "$S/outputs.list")
-  $PYLOG hash "$TOP" "$S/outputs.list" > "$S/replay.sha"
-  $PYLOG diff "$S/record.sha" "$S/replay.sha" > "$S/replay.diff"
+  $PYLOG hash "$TOP" "$S/outputs.list" > "$R/replay.sha"
+  $PYLOG diff "$S/record.sha" "$R/replay.sha" > "$R/replay.diff"
   # Every action recorded in step 1 that runs again must hit. Some recorded
   # actions don't run again: `ninja -t clean TARGETS` leaves their outputs
   # (they were rebuilt in step 1 only because soong_ui had regenerated the
@@ -207,7 +250,7 @@ rec = {tuple(e["outs"]) for e in log(sys.argv[1]) if e["result"] == "miss"}
 rep = log(sys.argv[2])
 ran = {tuple(e["outs"]) for e in rep}
 hit = {tuple(e["outs"]) for e in rep if e["result"] == "hit"}
-print(len((rec & ran) - hit), len(rec - ran))' "$S/record.jsonl" "$S/replay.jsonl")
+print(len((rec & ran) - hit), len(rec - ran))' "$S/record.jsonl" "$R/replay.jsonl")
   echo "   $NOTRUN recorded actions did not run again (outputs survived the clean)"
   [ "$MISSED" = 0 ] && pass "every recorded action that ran again replayed (${TIME[replay]}s)" \
     || fail "$MISSED recorded actions did not hit on replay"
@@ -216,8 +259,8 @@ print(len((rec & ran) - hit), len(rec - ran))' "$S/record.jsonl" "$S/replay.json
 import json, sys
 for e in map(json.loads, open(sys.argv[1])):
     if e["result"] == "miss":
-        print(e.get("rule"), (e.get("outs") or ["?"])[0], e.get("mismatch"), sep="\t")' "$S/replay.jsonl" > "$S/replay-misses.tsv"
-  [ -s "$S/replay.diff" ] && fail "$(wc -l < "$S/replay.diff") of $REC recorded outputs differ after replay ($S/replay.diff)" \
+        print(e.get("rule"), (e.get("outs") or ["?"])[0], e.get("mismatch"), sep="\t")' "$R/replay.jsonl" > "$R/replay-misses.tsv"
+  [ -s "$R/replay.diff" ] && fail "$(wc -l < "$R/replay.diff") of $REC recorded outputs differ after replay ($R/replay.diff)" \
     || pass "$REC recorded outputs bit-identical after replay"
 fi
 
@@ -233,7 +276,9 @@ if [ "${PLAIN:-0}" = 1 ]; then
 fi
 disk "$WORK"
 
-python3 -I - "$WORK/results.json" "${TGT[*]}" "$(cat "$S/closure.count")" "$PCT" "${TIME[record]:-}" "${TIME[replay]:-}" "${TIME[plain]:-}" "${FAILS[@]}" <<'PY'
+RESULTS=$WORK/results.json
+[ "$RECORD" = 1 ] || RESULTS=$R/results.json
+python3 -I - "$RESULTS" "${TGT[*]}" "$(cat "$S/closure.count")" "$PCT" "${TIME[record]:-}" "${TIME[replay]:-}" "${TIME[plain]:-}" "${FAILS[@]}" <<'PY'
 import json, sys
 out, targets, closure, pct, rec, rep, plain, *fails = sys.argv[1:]
 json.dump({"targets": targets, "closure_actions": int(closure), "cacheable_pct": float(pct),
@@ -252,5 +297,5 @@ for l in open(sys.argv[1]):
         kinds.update(d["kind"] for d in j["diffs"])
 print(f"   dual: {n} actions, {bad} with differences {dict(kinds)}")' "$RFS_STORE/log/dual.jsonl"
 fi
-echo "results: $WORK/results.json, report: $WORK/coverage.md"
+echo "results: $RESULTS, report: $WORK/coverage.md"
 [ ${#FAILS[@]} = 0 ] && { echo PASS; exit 0; } || { echo "FAIL (${#FAILS[@]})"; exit 1; }

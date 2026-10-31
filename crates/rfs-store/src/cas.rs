@@ -101,8 +101,9 @@ impl Cas {
 
     /// Atomically replace `dest` with a copy of blob `d` (reflink if the
     /// filesystem supports it). Mode is 0666/0777 minus the process umask,
-    /// which is what the original tool would have produced.
-    pub fn materialize(&self, d: &Digest, dest: &Path, exec: bool, umask: u32) -> io::Result<()> {
+    /// which is what the original tool would have produced. Returns whether
+    /// the blob was reflinked (false: byte copy).
+    pub fn materialize(&self, d: &Digest, dest: &Path, exec: bool, umask: u32) -> io::Result<bool> {
         let dir = dest.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let tmp = tmp_name(dir);
@@ -118,7 +119,8 @@ impl Cas {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
         fs::rename(&tmp, dest).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
-        })
+        })?;
+        Ok(cloned)
     }
 }
 

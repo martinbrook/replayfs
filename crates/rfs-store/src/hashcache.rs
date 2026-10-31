@@ -13,11 +13,76 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::Digest;
 
 pub const MIN_AGE: Duration = Duration::from_secs(2);
+
+/// Per-process counters for the replay profile (M1+ P1). `rfs-exec` runs one
+/// action per process, so these are per-action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// `hash_file` calls answered from the cache.
+    pub hits: u64,
+    /// `hash_file` calls that read the file.
+    pub misses: u64,
+    /// Bytes read to hash files on a miss.
+    pub hashed_bytes: u64,
+    /// Time spent reading and hashing on a miss.
+    pub hash_ns: u64,
+    /// Time spent on stat + cache-entry lookup (hits and misses).
+    pub lookup_ns: u64,
+    /// Entries written by `seed`.
+    pub seeded: u64,
+}
+
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+static HASHED_BYTES: AtomicU64 = AtomicU64::new(0);
+static HASH_NS: AtomicU64 = AtomicU64::new(0);
+static LOOKUP_NS: AtomicU64 = AtomicU64::new(0);
+static SEEDED: AtomicU64 = AtomicU64::new(0);
+
+pub fn counters() -> Counters {
+    Counters {
+        hits: HITS.load(Ordering::Relaxed),
+        misses: MISSES.load(Ordering::Relaxed),
+        hashed_bytes: HASHED_BYTES.load(Ordering::Relaxed),
+        hash_ns: HASH_NS.load(Ordering::Relaxed),
+        lookup_ns: LOOKUP_NS.load(Ordering::Relaxed),
+        seeded: SEEDED.load(Ordering::Relaxed),
+    }
+}
+
+impl std::ops::Sub for Counters {
+    type Output = Counters;
+    fn sub(self, o: Counters) -> Counters {
+        Counters {
+            hits: self.hits - o.hits,
+            misses: self.misses - o.misses,
+            hashed_bytes: self.hashed_bytes - o.hashed_bytes,
+            hash_ns: self.hash_ns - o.hash_ns,
+            lookup_ns: self.lookup_ns - o.lookup_ns,
+            seeded: self.seeded - o.seeded,
+        }
+    }
+}
+
+fn ns(t: Instant) -> u64 {
+    t.elapsed().as_nanos() as u64
+}
+
+/// Current value of the clock the kernel stamps inode times from.
+fn coarse_now() -> Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) };
+    Duration::new(ts.tv_sec.max(0) as u64, ts.tv_nsec.max(0) as u32)
+}
+
+fn ctime_of(m: &fs::Metadata) -> Duration {
+    Duration::new(m.ctime().max(0) as u64, m.ctime_nsec().max(0) as u32)
+}
 
 #[derive(Clone, Debug)]
 pub struct HashCache {
@@ -79,16 +144,24 @@ impl HashCache {
 
     /// Hash the content of a regular file (symlinks followed).
     pub fn hash_file(&self, path: &Path) -> std::io::Result<Digest> {
+        let t = Instant::now();
         let before = fs::metadata(path)?;
         let key = stat_key(&before);
         if let Some(e) = self.entry(&key) {
             if let Ok(s) = fs::read_to_string(&e) {
                 if let Some(d) = Digest::from_hex(s.trim()) {
+                    LOOKUP_NS.fetch_add(ns(t), Ordering::Relaxed);
+                    HITS.fetch_add(1, Ordering::Relaxed);
                     return Ok(d);
                 }
             }
         }
+        LOOKUP_NS.fetch_add(ns(t), Ordering::Relaxed);
+        let t = Instant::now();
         let d = Digest::of_file(path)?;
+        HASH_NS.fetch_add(ns(t), Ordering::Relaxed);
+        HASHED_BYTES.fetch_add(before.size(), Ordering::Relaxed);
+        MISSES.fetch_add(1, Ordering::Relaxed);
         if let Some(e) = self.entry(&key) {
             // Only cache if nothing changed while hashing and the file is not
             // racily new.
@@ -99,6 +172,39 @@ impl HashCache {
             }
         }
         Ok(d)
+    }
+
+    /// Hash-cache seeding (plan risk 8): record that the regular file at
+    /// `path`, just renamed into place with content `d` (a CAS blob, so the
+    /// content is known without reading it), has that hash. Keyed on its
+    /// final stat. Returns the file's ctime if an entry was written.
+    ///
+    /// Not seeded: files whose ctime has no sub-second part (a filesystem with
+    /// 1 s or 2 s timestamps, where a same-size rewrite keeps the key for too
+    /// long). The caller must call [`wait_past`] with the largest returned
+    /// ctime before anything that depends on the file can run; see there.
+    pub fn seed(&self, path: &Path, d: &Digest) -> Option<Duration> {
+        let m = fs::symlink_metadata(path).ok()?;
+        if !m.is_file() || m.ctime_nsec() == 0 {
+            return None;
+        }
+        let e = self.entry(&stat_key(&m))?;
+        atomic_write(&e, d.to_hex().as_bytes()).ok()?;
+        SEEDED.fetch_add(1, Ordering::Relaxed);
+        Some(ctime_of(&m))
+    }
+}
+
+/// Block until the kernel's timestamp clock has moved past `ctime`, so that
+/// any later change to a seeded file gets a newer ctime and therefore a new
+/// cache key. Before this returns, only processes that don't depend on the
+/// action (Ninja has not seen it finish) could rewrite its outputs in the
+/// same tick; such a writer makes a clean build racy as well. Bounded by
+/// one clock tick (1-10 ms).
+pub fn wait_past(ctime: Duration) {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while coarse_now() <= ctime && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_micros(500));
     }
 }
 
@@ -117,5 +223,22 @@ mod tests {
         fs::write(&f, b"two").unwrap();
         assert_eq!(hc.hash_file(&f).unwrap(), Digest::of(b"two"));
         assert!(!t.path().join("hc").exists());
+    }
+
+    #[test]
+    fn seeded_entries_hit_until_the_file_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let hc = HashCache::new(t.path().join("hc"));
+        let f = t.path().join("f");
+        fs::write(&f, b"one").unwrap();
+        let ct = hc.seed(&f, &Digest::of(b"one")).expect("seeded");
+        wait_past(ct);
+        assert!(coarse_now() > ct);
+        let c0 = counters();
+        assert_eq!(hc.hash_file(&f).unwrap(), Digest::of(b"one"));
+        assert_eq!((counters() - c0).hits, 1);
+        // Same size, rewritten in place after wait_past: new ctime, new key.
+        fs::write(&f, b"two").unwrap();
+        assert_eq!(hc.hash_file(&f).unwrap(), Digest::of(b"two"));
     }
 }
