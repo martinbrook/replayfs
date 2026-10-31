@@ -29,7 +29,7 @@ fn main() -> Result<()> {
         stdout: None,
         stderr: None,
     };
-    let trace = rfs_trace::trace(&cmd, &HashCache::disabled())?;
+    let trace = rfs_trace::trace_with(rfs_trace::Backend::from_env()?, &cmd, &HashCache::disabled())?;
     println!("{}", serde_json::to_string_pretty(&trace)?);
     Ok(())
 }

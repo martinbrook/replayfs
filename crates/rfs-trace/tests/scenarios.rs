@@ -217,7 +217,14 @@ fn stat_access_readlink() {
     check(
         "stat_access_readlink",
         |d| {
-            files(d, &[("f", "12345"), ("pathfile", "f\0")]);
+            files(
+                d,
+                &[
+                    ("f", "12345"),
+                    ("pathfile", "f\0"),
+                    ("emptyfile", &format!("{}\0", "x".repeat(4096))),
+                ],
+            );
             symlink("f", d.join("l")).unwrap();
             symlink("nowhere", d.join("dangling")).unwrap();
         },
@@ -245,6 +252,11 @@ libc.mmap.restype = ctypes.c_void_p
 libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
 addr = libc.mmap(None, 4096, 1, 2, os.open('pathfile', os.O_RDONLY), 0)
 libc.access(ctypes.c_void_p(addr), 0)
+# fd-only statx whose empty path sits in a page not yet mapped (rustc's .rodata on
+# AOSP): names no file, not unreadable.
+fd = os.open('emptyfile', os.O_RDONLY)
+addr = libc.mmap(None, 8192, 1, 2, fd, 0)
+libc.syscall(332, fd, ctypes.c_void_p(addr + 4096), 0x1000, 0xfff, ctypes.create_string_buffer(256))
 ",
             )
         },

@@ -52,6 +52,14 @@
     {
       "follow": true,
       "obs": {
+        "hash": "ce6145db14c7cab966535acd5a6ba04a0049e5ae3f70e3b36889e2daeeca5d5f",
+        "t": "file"
+      },
+      "path": "$T/emptyfile"
+    },
+    {
+      "follow": true,
+      "obs": {
         "hash": "d961b78d07d306768e86db622d03662aa988ab11991d7617a706111310d1adca",
         "t": "file"
       },

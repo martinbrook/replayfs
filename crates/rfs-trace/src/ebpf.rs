@@ -118,6 +118,25 @@ fn path_ptr(nr: i64, a: &[u64; 6]) -> Option<u64> {
     }
 }
 
+/// Whether a syscall whose path string was unreadable at entry and exit was
+/// an fd-only call with an empty path (`statx(fd, "", AT_EMPTY_PATH)`, as
+/// Rust's std does it, with the "" in a page of .rodata not yet faulted in).
+/// The kernel short-circuits "" without a path walk (6.12 never even maps the
+/// page), while any non-empty path that succeeded went through
+/// filename_lookup, whose fexit hook records `lookup`. So: AT_EMPTY_PATH set,
+/// success, the lookup hook attached, and no lookup seen. Anything else stays
+/// unreadable.
+#[allow(non_upper_case_globals)]
+fn empty_path_fd_only(nr: i64, a: &[u64; 6], ret: i64, lookup: bool, lookup_facts: bool) -> bool {
+    use libc::*;
+    let flags = match nr {
+        SYS_statx => a[2],
+        SYS_newfstatat | SYS_faccessat2 => a[3],
+        _ => return false,
+    };
+    flags & AT_EMPTY_PATH as u64 != 0 && ret == 0 && lookup_facts && !lookup
+}
+
 pub(crate) struct Backend<'a> {
     t: Tracer<'a>,
     session: Box<dyn Events>,
@@ -420,6 +439,11 @@ impl<'a> Backend<'a> {
                     if p.nr == nr {
                         if p.raw.is_none() {
                             p.raw = path;
+                        }
+                        if p.raw.is_none() && empty_path_fd_only(nr, &p.args, ret, lookup.is_some(), self.lookup_facts)
+                        {
+                            // Names no file, like "" seen at entry.
+                            return;
                         }
                         self.exit(tid, p, ret, facts, lookup, real, data, data_truncated);
                     }
@@ -819,4 +843,31 @@ fn recv_fd(sock: RawFd) -> Result<OwnedFd> {
         bail!("no fd in the listener message");
     }
     Ok(unsafe { OwnedFd::from_raw_fd(*(libc::CMSG_DATA(c) as *const i32)) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::empty_path_fd_only;
+
+    #[test]
+    fn unreadable_empty_path_is_fd_only_only_without_a_lookup() {
+        let statx = [3, 0x7f00_0000_04ca, 0x1000, 0xfff, 0, 0];
+        assert!(empty_path_fd_only(libc::SYS_statx, &statx, 0, false, true));
+        // A path walk happened: the string was not empty.
+        assert!(!empty_path_fd_only(libc::SYS_statx, &statx, 0, true, true));
+        // Failed, or no lookup hook to tell: unknown.
+        assert!(!empty_path_fd_only(libc::SYS_statx, &statx, -2, false, true));
+        assert!(!empty_path_fd_only(libc::SYS_statx, &statx, 0, false, false));
+        // No AT_EMPTY_PATH: a real path.
+        assert!(!empty_path_fd_only(
+            libc::SYS_statx,
+            &[3, 1, 0, 0xfff, 0, 0],
+            0,
+            false,
+            true
+        ));
+        let fstatat = [3, 1, 0, 0x1000, 0, 0];
+        assert!(empty_path_fd_only(libc::SYS_newfstatat, &fstatat, 0, false, true));
+        assert!(!empty_path_fd_only(libc::SYS_openat, &fstatat, 0, false, true));
+    }
 }
