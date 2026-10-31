@@ -115,12 +115,41 @@ stop.
    each action's differences to `<store>/log/dual.jsonl`. Order: libbase
    closure, then full droid record. **Pass: 0 reads ptrace saw that eBPF
    missed**; any eBPF-only read explained.
-3. **V3 replay (VM):** eBPF-only full-droid record, then replay with
+
+   **Results (build VM, kernel 6.12, AOSP 16 droid, binaries at da1ae7c):**
+   - libbase closure: 5,523 actions, 0 differences after the statx NULL-path
+     fix (da1ae7c); 5,593 outputs bit-identical.
+   - Full droid, 2026-10-30: 223,525 actions, 100.00% cacheable, 0 failures.
+     Record 26,520 s with both tracers (run 6, ptrace only: 25,907 s).
+     7,436 actions differ. **No cacheable action has a read or write that
+     eBPF missed without tainting the action.** The differences:
+     - 5,659 only `/tmp/hsperfdata_*` (JVM mmap counters, dropped by the
+       policy); ~1,790 the action's own `/proc` (dropped too). Dual mode
+       now diffs after the policy filter (7172cec).
+     - ~1,130 eBPF-only taints on aidl's own temp outputs, hashed as if
+       inputs (fixed, 7172cec).
+     - 180 reads missed, each in an action tainted "base directory not
+       resolved": a path string not paged in at entry (fixed, 45faacf).
+     - 2 writes missed (aapt2 `.flat`), tainted: the sync-barrier race,
+       E9 (fixed, 8bf62b6).
+     - One nsjail action (trusty_security_vm): ~65k path differences inside
+       the sandbox's mount namespace; uncacheable on both sides.
+     - 0 ptrace-only taints, 0 exit differences.
+     The literal pass bar (0 reads missed) is not met by these binaries:
+     every miss was tainted, so safe, but cost cacheability under eBPF. The
+     three fixes are covered by tests; a dual rerun with them is still to do.
+   - Replay of the ptrace record: 221,849 hits, 1,374 misses (run 6: 809),
+     358,995 of 358,996 outputs bit-identical. Neither failure involves the
+     tracers: 728 misses are run 6's ndk sysroot listing; ~577 are rustc/
+     clippy `-L` listings of liblog's output dir, whose contents depend on
+     the schedule; the one differing output is
+     `release_config_map.timestamp`, a date its action writes when it reruns.
+3. **V3 replay (VM):** eBPF-only full-droid record (with the V2 fixes), then replay with
    coverage.sh: all outputs bit-identical, hits >= run 6 (99.64%), same miss
    classes.
-4. **V4 overhead (VM):** plain vs ptrace vs eBPF record on the libbase closure
-   and framework-minus-apex, 3 runs each; full droid eBPF record against run 6
-   (25,907 s). A plain full-droid baseline on XFS doesn't exist yet (~7 h).
+4. **V4 overhead (VM):** the V3 run adds a plain build (PLAIN=1) on the same
+   disk: eBPF record vs plain is the full-droid overhead. Plus plain vs
+   ptrace vs eBPF on the libbase closure, 3 runs each.
 
 ### Running it on the VM
 ```sh
