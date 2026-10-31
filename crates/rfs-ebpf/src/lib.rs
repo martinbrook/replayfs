@@ -188,14 +188,15 @@ impl Collector {
         let mut bpf = EbpfLoader::new()
             .btf(Some(&btf))
             .set_max_entries("scratch", cpus)
-            // Test hook: a tiny ring (e.g. 4096) to check that lost records
-            // make actions uncacheable.
+            // 256 MiB: 64 MiB overflowed on a burst of ~32 skia compiles in
+            // V3 (180 actions lost events). Test hook: a tiny ring (e.g.
+            // 4096) to check that lost records make actions uncacheable.
             .set_max_entries(
                 "events",
                 std::env::var("RFS_EBPF_RING_BYTES")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(64 << 20),
+                    .unwrap_or(256 << 20),
             )
             .load(BPF_OBJ)
             .context("loading rfs.bpf.o")?;
@@ -337,6 +338,10 @@ impl Positions {
 }
 
 fn reader(inner: Arc<Inner>, mut ring: RingBuf<MapData>, pos: Positions) {
+    // The one consumer of the ring competes with the build for CPU (load ~60
+    // on 32 CPUs in V3); if it falls behind, events are lost and actions
+    // become uncacheable. Raise its priority when allowed (root daemon).
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -10) };
     let ring_fd = ring.as_raw_fd();
     let kick = inner.kick.as_raw_fd();
     // Sync requests waiting for the consumer to pass the producer position

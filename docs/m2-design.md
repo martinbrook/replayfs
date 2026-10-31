@@ -53,7 +53,7 @@ difference between their traces can only come from capture.
   process sees them. A string not resident at entry (non-sleepable BPF can't
   fault it in) is re-read at exit, or for a successful execve taken from the
   kernel's copy in `sched_process_exec`.
-- Transport: one 64 MB ring buffer. Every record that can't be delivered is
+- Transport: one 256 MB ring buffer (64 MB overflowed in V3), read by a thread at nice -10. Every record that can't be delivered is
   counted per action (`lost`), which taints the action.
 - `rfs-traced` (`src/bin/rfs-traced.rs`, `src/remote.rs`): one root daemon
   holds the programs; each `rfs-exec` connects over `/run/rfs-traced.sock`
