@@ -1,0 +1,35 @@
+{
+  "exit": {
+    "code": 0
+  },
+  "reads": [
+    {
+      "follow": true,
+      "obs": {
+        "exec": true,
+        "kind": "dir",
+        "size": null,
+        "t": "stat"
+      },
+      "path": "$T"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "e87b065684e1003950e1996781ed3cf0a6c88751726df8b9963694f204905b3d",
+        "t": "file"
+      },
+      "path": "$T/script.sh"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "t": "absent"
+      },
+      "path": "$T/missing-tool"
+    }
+  ],
+  "renamed_to": [],
+  "taints": [],
+  "written": []
+}

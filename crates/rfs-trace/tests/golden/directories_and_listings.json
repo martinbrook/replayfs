@@ -1,0 +1,68 @@
+{
+  "exit": {
+    "code": 0
+  },
+  "reads": [
+    {
+      "follow": false,
+      "obs": {
+        "kind": "dir",
+        "t": "kind"
+      },
+      "path": "$T/in"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "t": "file"
+      },
+      "path": "$T/in/a"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "kind": "dir",
+        "t": "kind"
+      },
+      "path": "$T/big"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "kind": "dir",
+        "t": "kind"
+      },
+      "path": "$T/in"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "listing": "3024abeb247921b26ecb5ba87161312510a04023a9831ae32b0756c92f86f7cf",
+        "t": "dir"
+      },
+      "path": "$T/big"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "listing": "55a01d7f389c7df5218c21c17594c483474165234dbc041f7134c255a04d79af",
+        "t": "dir"
+      },
+      "path": "$T/in"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "t": "absent"
+      },
+      "path": "$T/no"
+    }
+  ],
+  "renamed_to": [],
+  "taints": [],
+  "written": [
+    "$T/out",
+    "$T/out/x"
+  ]
+}
