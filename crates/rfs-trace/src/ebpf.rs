@@ -463,6 +463,16 @@ impl<'a> Backend<'a> {
         match &p.raw {
             Some(raw) => self.resolve(p.tgid, tid, raw, &p.base),
             None => {
+                if std::env::var_os("RFS_EBPF_DEBUG").is_some() {
+                    // Diagnosis only: what the string reads as now, from
+                    // userspace (the task may have moved on).
+                    let ptr = path_ptr(p.nr, &p.args).unwrap_or(0);
+                    let now = crate::mem::read_cstr(Pid::from_raw(tid), ptr);
+                    eprintln!(
+                        "rfs-ebpf debug: tid {tid} tgid {} nr {} args {:x?} path unreadable at entry and exit; reads now as {now:?}",
+                        p.tgid, p.nr, p.args
+                    );
+                }
                 self.t.taint(
                     TaintKind::Unobservable,
                     format!("syscall {}: path argument unreadable", p.nr),
