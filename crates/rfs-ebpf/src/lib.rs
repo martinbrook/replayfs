@@ -134,8 +134,10 @@ pub enum Class {
 }
 
 pub enum Msg {
-    /// One raw ring-buffer record (see [`events::parse`]).
-    Ev(Vec<u8>),
+    /// Raw ring-buffer records (see [`events::parse`]), each prefixed with
+    /// its length as a native-endian u32. One per action per drain: a send
+    /// and an allocation per record made the reader the bottleneck.
+    Evs(Vec<u8>),
     /// Everything committed to the ring before the matching
     /// [`Session::sync`] call has been delivered.
     Barrier(u64),
@@ -376,14 +378,31 @@ fn reader(inner: Arc<Inner>, mut ring: RingBuf<MapData>, pos: Positions) {
         let mut woken: Vec<u64> = Vec::new();
         {
             let subs = inner.subs.lock().unwrap();
+            let mut batches: HashMap<u64, Vec<u8>> = HashMap::new();
             while let Some(item) = ring.next() {
                 let Some(action) = events::action_of(&item) else {
                     continue;
                 };
                 let Some(sub) = subs.get(&action) else { continue };
-                let _ = sub.tx.send(Msg::Ev(item.to_vec()));
-                if !woken.contains(&action) {
-                    woken.push(action);
+                let b = batches.entry(action).or_default();
+                b.extend_from_slice(&(item.len() as u32).to_ne_bytes());
+                b.extend_from_slice(&item);
+                // Bound the delay on a long drain.
+                if b.len() >= 1 << 20 {
+                    let _ = sub.tx.send(Msg::Evs(std::mem::take(b)));
+                    poke(sub.wake.as_raw_fd());
+                }
+            }
+            // Before any barrier below: a barrier means all earlier records
+            // were delivered.
+            for (action, b) in batches {
+                if let Some(sub) = subs.get(&action) {
+                    if !b.is_empty() {
+                        let _ = sub.tx.send(Msg::Evs(b));
+                    }
+                    if !woken.contains(&action) {
+                        woken.push(action);
+                    }
                 }
             }
             let consumed = pos.consumer();
@@ -405,6 +424,15 @@ fn reader(inner: Arc<Inner>, mut ring: RingBuf<MapData>, pos: Positions) {
                 }
             }
         }
+    }
+}
+
+/// Unpack a [`Msg::Evs`] batch.
+fn split(mut b: &[u8], out: &mut Vec<Vec<u8>>) {
+    while b.len() >= 4 {
+        let n = u32::from_ne_bytes(b[..4].try_into().unwrap()) as usize;
+        out.push(b[4..4 + n].to_vec());
+        b = &b[4 + n..];
     }
 }
 
@@ -441,8 +469,8 @@ impl Session {
         drain(self.wake.as_raw_fd());
         let mut out = Vec::new();
         while let Ok(m) = self.rx.try_recv() {
-            if let Msg::Ev(e) = m {
-                out.push(e);
+            if let Msg::Evs(b) = m {
+                split(&b, &mut out);
             }
         }
         out
@@ -459,7 +487,7 @@ impl Session {
         let mut out = Vec::new();
         loop {
             match self.rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(Msg::Ev(e)) => out.push(e),
+                Ok(Msg::Evs(b)) => split(&b, &mut out),
                 Ok(Msg::Barrier(s)) if s == seq => break,
                 Ok(Msg::Barrier(_)) => {}
                 Err(e) => return Err(anyhow!("event reader stalled: {e}")),
@@ -559,5 +587,20 @@ impl Events for Local {
     }
     fn lookup_facts(&self) -> bool {
         self.lookup_facts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn split_unpacks_a_batch_in_order() {
+        let mut b = Vec::new();
+        for r in [&b"abc"[..], b"", b"de"] {
+            b.extend_from_slice(&(r.len() as u32).to_ne_bytes());
+            b.extend_from_slice(r);
+        }
+        let mut out = Vec::new();
+        super::split(&b, &mut out);
+        assert_eq!(out, vec![b"abc".to_vec(), vec![], b"de".to_vec()]);
     }
 }

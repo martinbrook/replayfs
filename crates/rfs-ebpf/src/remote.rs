@@ -130,9 +130,12 @@ fn client(collector: &'static Collector, conn: UnixStream) -> Result<()> {
             },
         ];
         unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) };
+        // One write for the whole batch.
+        let mut b = Vec::new();
         for r in session.take_raw() {
-            frame(&mut out, K_EVENT, &r)?;
+            frame(&mut b, K_EVENT, &r)?;
         }
+        out.write_all(&b)?;
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
             continue;
         }
