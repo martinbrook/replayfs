@@ -64,12 +64,20 @@ LUNCH=${LUNCH:-sdk_car_x86_64-trunk_staging-userdebug}
 # outputs (javac's anno.srcjar, write-if-changed .textproto) and validation
 # timestamps survive, and a "clean" build then skips writing them. Every
 # declared output rfs-exec has seen is kept in all-outs.list and removed too.
-ALL_OUTS=$WORK/all-outs.list
+# The list lives in OUT_DIR, not WORK: the outputs left behind belong to the
+# out dir, whichever run (or store) built them. It takes the whole exec log
+# too, so a run killed before its record step was cut still contributes.
+ALL_OUTS=$TOP/$OUT_DIR/.rfs-all-outs.list
+mkdir -p "$TOP/$OUT_DIR"
 merge_outs() { [ -f "$1" ] && python3 -I -c '
 import json, sys
 for l in open(sys.argv[1]):
-    for o in json.loads(l).get("outs") or []: print(o)' "$1" >> "$ALL_OUTS"; true; }
+    try: outs = json.loads(l).get("outs")
+    except ValueError: continue  # a line cut short by a kill
+    for o in outs or []: print(o)' "$1" >> "$ALL_OUTS"; true; }
+[ -f "$WORK/all-outs.list" ] && cat "$WORK/all-outs.list" >> "$ALL_OUTS"
 merge_outs "$WORK/steps/record.jsonl"
+merge_outs "$WORK/store/log/exec.jsonl"
 [ -f "$ALL_OUTS" ] && sort -u -o "$ALL_OUTS" "$ALL_OUTS"
 rm -rf "$WORK/store" "$WORK/steps"
 mkdir -p "$WORK/steps"
