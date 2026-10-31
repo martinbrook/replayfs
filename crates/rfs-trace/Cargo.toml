@@ -12,6 +12,7 @@ nix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rfs-store.workspace = true
+rfs-ebpf = { path = "../rfs-ebpf" }
 
 [dev-dependencies]
 tempfile.workspace = true

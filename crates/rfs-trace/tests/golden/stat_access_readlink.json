@@ -1,0 +1,86 @@
+{
+  "exit": {
+    "code": 0
+  },
+  "reads": [
+    {
+      "follow": false,
+      "obs": {
+        "exec": true,
+        "kind": "symlink",
+        "size": null,
+        "t": "stat"
+      },
+      "path": "$T/l"
+    },
+    {
+      "follow": false,
+      "obs": {
+        "t": "link",
+        "target": "f"
+      },
+      "path": "$T/l"
+    },
+    {
+      "follow": false,
+      "obs": {
+        "t": "link",
+        "target": null
+      },
+      "path": "$T/f"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "exec": false,
+        "kind": "file",
+        "size": 5,
+        "t": "stat"
+      },
+      "path": "$T/f"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "exec": false,
+        "kind": "file",
+        "size": 5,
+        "t": "stat"
+      },
+      "path": "$T/l"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "ce6145db14c7cab966535acd5a6ba04a0049e5ae3f70e3b36889e2daeeca5d5f",
+        "t": "file"
+      },
+      "path": "$T/emptyfile"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "d961b78d07d306768e86db622d03662aa988ab11991d7617a706111310d1adca",
+        "t": "file"
+      },
+      "path": "$T/pathfile"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "t": "absent"
+      },
+      "path": "$T/dangling"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "t": "absent"
+      },
+      "path": "$T/nope"
+    }
+  ],
+  "renamed_to": [],
+  "taints": [],
+  "written": []
+}

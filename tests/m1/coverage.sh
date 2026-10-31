@@ -22,11 +22,18 @@
 #   REPLAY   1 (default) runs step 2
 #   PLAIN    1 runs step 3 (default 0: one more full build)
 #   SKIP_SOONG=1  reuse the Ninja files from a previous run
+#   OUT_DIR  build output dir, relative to TOP (default out); another name
+#            keeps an existing out/ untouched
 #   MIN_PCT  pass threshold (default 95)
 #   JOBS     ninja -j (default 4: JVM actions plus the ~8 GB Ninja graph
 #            overrun 15 GB of RAM at -j8)
 #   MIN_FREE_GB  stop a build when free disk drops below this (default 3)
+#   RFS_TRACER   ptrace (default), ebpf or dual (M2, docs/m2-design.md);
+#                RFS_TRACED names the rfs-traced socket if not the default
 set -uo pipefail
+OUT_DIR=${OUT_DIR:-out}
+case $OUT_DIR in /*|*..*) echo "OUT_DIR must be a name relative to TOP" >&2; exit 2 ;; esac
+export OUT_DIR
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 NINJA=${NINJA:-$ROOT/third_party/ninja/out/ninja}
 RFS_EXEC=$ROOT/target/release/rfs-exec
@@ -57,12 +64,20 @@ LUNCH=${LUNCH:-sdk_car_x86_64-trunk_staging-userdebug}
 # outputs (javac's anno.srcjar, write-if-changed .textproto) and validation
 # timestamps survive, and a "clean" build then skips writing them. Every
 # declared output rfs-exec has seen is kept in all-outs.list and removed too.
-ALL_OUTS=$WORK/all-outs.list
+# The list lives in OUT_DIR, not WORK: the outputs left behind belong to the
+# out dir, whichever run (or store) built them. It takes the whole exec log
+# too, so a run killed before its record step was cut still contributes.
+ALL_OUTS=$TOP/$OUT_DIR/.rfs-all-outs.list
+mkdir -p "$TOP/$OUT_DIR"
 merge_outs() { [ -f "$1" ] && python3 -I -c '
 import json, sys
 for l in open(sys.argv[1]):
-    for o in json.loads(l).get("outs") or []: print(o)' "$1" >> "$ALL_OUTS"; true; }
+    try: outs = json.loads(l).get("outs")
+    except ValueError: continue  # a line cut short by a kill
+    for o in outs or []: print(o)' "$1" >> "$ALL_OUTS"; true; }
+[ -f "$WORK/all-outs.list" ] && cat "$WORK/all-outs.list" >> "$ALL_OUTS"
 merge_outs "$WORK/steps/record.jsonl"
+merge_outs "$WORK/store/log/exec.jsonl"
 [ -f "$ALL_OUTS" ] && sort -u -o "$ALL_OUTS" "$ALL_OUTS"
 rm -rf "$WORK/store" "$WORK/steps"
 mkdir -p "$WORK/steps"
@@ -76,7 +91,7 @@ if [ "${SKIP_SOONG:-0}" != 1 ]; then
     || die "soong_ui failed"
 fi
 PRODUCT=${LUNCH%%-*}
-NINJA_FILE=out/combined-$PRODUCT.ninja
+NINJA_FILE=$OUT_DIR/combined-$PRODUCT.ninja
 [ -f "$TOP/$NINJA_FILE" ] || die "no $NINJA_FILE"
 # Same environment as tests/m0/aosp-exit-test.sh (docs/m0-aosp.md A3), plus
 # OUT_DIR, which soong_ui exports and commands use (header-abi-dumper
@@ -87,10 +102,11 @@ JDK=$(ls -d "$TOP"/prebuilts/jdk/jdk21/linux-x86 "$TOP"/prebuilts/jdk/jdk*/linux
 ACTION_PATH=$TOP/prebuilts/build-tools/path/linux-x86:$TOP/prebuilts/build-tools/linux-x86/bin${JDK:+:$JDK/bin}:/usr/bin:/bin
 # Rust code reads TARGET_BUILD_VARIANT at compile time (authfs_service's
 # env!()); soong_ui exports it and TARGET_PRODUCT from lunch.
-ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR=out ${JDK:+JAVA_HOME="$JDK"}
+ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR="$OUT_DIR" ${JDK:+JAVA_HOME="$JDK"}
       TARGET_PRODUCT="$PRODUCT" TARGET_BUILD_VARIANT="${LUNCH##*-}" PYTHONDONTWRITEBYTECODE=1 RFS_STORE="$RFS_STORE" RFS_ROOT="$RFS_ROOT"
       ${RFS_ENV_ALLOW:+RFS_ENV_ALLOW="$RFS_ENV_ALLOW"}
-      ${RFS_HOST_PREFIXES:+RFS_HOST_PREFIXES="$RFS_HOST_PREFIXES"})
+      ${RFS_HOST_PREFIXES:+RFS_HOST_PREFIXES="$RFS_HOST_PREFIXES"}
+      ${RFS_TRACER:+RFS_TRACER="$RFS_TRACER"} ${RFS_TRACED:+RFS_TRACED="$RFS_TRACED"})
 nj() { (cd "$TOP" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
 # See aosp-exit-test.sh: outputs of no-input edges survive cleans (A7).
 # keep.tar lives outside steps/ and is restored at start, so a run killed
@@ -124,13 +140,15 @@ clean() {
   restore_keep
   trap - INT TERM
 }
-# Run a build, stopping it if free disk on TOP's filesystem falls below
-# MIN_FREE_GB (the store grows by about the size of the outputs).
+# Run a build, stopping it if free disk on the filesystem of TOP, OUT_DIR or
+# the store falls below MIN_FREE_GB (the store grows by about the size of the
+# outputs; OUT_DIR and WORK may be on another disk than TOP).
+min_free_gb() { df -BG --output=avail "$TOP" "$TOP/$OUT_DIR" "$WORK" | tail -n +2 | tr -dc '0-9\n' | sort -n | head -1; }
 guarded() {
   local out=$1; shift
   "$@" > "$out" 2>&1 & local pid=$!
   while kill -0 "$pid" 2>/dev/null; do
-    if [ "$(df -BG --output=avail "$TOP" | tail -1 | tr -dc 0-9)" -lt "$MIN_FREE_GB" ]; then
+    if [ "$(min_free_gb)" -lt "$MIN_FREE_GB" ]; then
       echo "disk below ${MIN_FREE_GB}G free: stopping build" | tee -a "$out" >&2
       pkill -TERM -P "$pid"; kill -TERM "$pid"; wait "$pid"; return 3
     fi
@@ -148,7 +166,7 @@ echo "== preflight"
 nj -t commands "${TGT[@]}" | wc -l > "$S/closure.count"
 pass "$(cat "$S/closure.count") actions in the closure of ${TGT[*]}"
 keep_noinput
-disk "$TOP"
+disk "$WORK"
 
 echo "== 1. clean build with rfs-exec (record)"
 clean; m=$(mark); t0=$(now)
@@ -167,7 +185,7 @@ $PYLOG hash "$TOP" "$S/outputs.list" > "$S/record.sha"
 # On a fresh out/ the preflight finds none of the no-input outputs, so the
 # next clean would delete them for good (A7). The record build made them.
 if [ ! -s "$K.list" ]; then echo "== keep no-input outputs made by the record build"; keep_noinput; fi
-disk "$TOP"
+disk "$WORK"
 
 if [ "${REPLAY:-1}" = 1 ]; then
   echo "== 2. clean rebuild with rfs-exec (replay)"
@@ -213,7 +231,7 @@ if [ "${PLAIN:-0}" = 1 ]; then
   [ -s "$S/plain.diff" ] && fail "$(wc -l < "$S/plain.diff") recorded outputs differ from the plain build ($S/plain.diff; check for nondeterminism before blaming replay)" \
     || pass "recorded outputs equal the plain build (${TIME[plain]}s)"
 fi
-disk "$TOP"
+disk "$WORK"
 
 python3 -I - "$WORK/results.json" "${TGT[*]}" "$(cat "$S/closure.count")" "$PCT" "${TIME[record]:-}" "${TIME[replay]:-}" "${TIME[plain]:-}" "${FAILS[@]}" <<'PY'
 import json, sys
@@ -222,5 +240,17 @@ json.dump({"targets": targets, "closure_actions": int(closure), "cacheable_pct":
            "seconds": {"record": rec, "replay": rep, "plain": plain}, "failures": fails},
           open(out, "w"), indent=2)
 PY
+# M2 dual mode: per-action differences between ptrace and eBPF.
+if [ -s "$RFS_STORE/log/dual.jsonl" ]; then
+  python3 -c '
+import json, sys, collections
+n = bad = 0; kinds = collections.Counter()
+for l in open(sys.argv[1]):
+    j = json.loads(l); n += 1
+    if not j["agree"]:
+        bad += 1
+        kinds.update(d["kind"] for d in j["diffs"])
+print(f"   dual: {n} actions, {bad} with differences {dict(kinds)}")' "$RFS_STORE/log/dual.jsonl"
+fi
 echo "results: $WORK/results.json, report: $WORK/coverage.md"
 [ ${#FAILS[@]} = 0 ] && { echo PASS; exit 0; } || { echo "FAIL (${#FAILS[@]})"; exit 1; }

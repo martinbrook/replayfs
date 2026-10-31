@@ -19,11 +19,13 @@
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("rfs-trace (M0) only supports x86_64");
 
+mod ebpf;
 mod exec;
 mod mem;
 mod seccomp;
+mod state;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CString, OsString};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -35,11 +37,12 @@ use nix::sys::signal::Signal;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{fork, ForkResult, Pid};
 use rfs_store::hashcache::HashCache;
-use rfs_store::observe::{self, listing_digest};
-use rfs_store::{FileKind, Observation, Read};
+use rfs_store::observe;
+use rfs_store::{Observation, Read};
 use serde::Serialize;
 
 use mem::{read_cstr, resolve};
+use state::{has_dotdot, Real, State};
 
 pub struct Command {
     /// argv[0] must be a path (absolute or relative to `cwd`); no PATH search.
@@ -89,7 +92,7 @@ pub struct Taint {
     pub detail: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Trace {
     pub exit: Exit,
     pub reads: Vec<Read>,
@@ -201,107 +204,49 @@ struct Proc {
 
 struct Tracer<'a> {
     hc: &'a HashCache,
-    reads: Vec<Read>,
-    read_set: HashSet<Read>,
-    written: Vec<PathBuf>,
-    written_set: HashSet<PathBuf>,
-    /// The same paths with the parent directory resolved (symlinks and `..`),
-    /// so a read spelled differently still matches (sbox runs copied tools
-    /// that load `bin/../lib64/libc++.so`).
-    written_real: HashSet<PathBuf>,
-    /// For reads spelled with `..`: the path the kernel resolved, taken while
-    /// it existed (scratch dirs are often gone by the time the action exits).
-    read_real: HashMap<usize, PathBuf>,
-    /// Paths whose first write by the action replaced them whole (O_TRUNC
-    /// or O_EXCL open, rename onto, unlink), so their earlier absence
-    /// can't have shaped the result.
-    replaced: HashSet<PathBuf>,
-    /// Rename destinations that were directories.
-    renamed_dirs: HashSet<PathBuf>,
-    /// Directories the action created with mkdir.
-    made_dirs: HashSet<PathBuf>,
-    taints: Vec<Taint>,
-    taint_set: HashSet<Taint>,
-    /// getdents in progress: (tid, fd) -> (dir, names seen so far).
-    listings: HashMap<(Pid, i32), (PathBuf, Vec<OsString>)>,
-    /// Directories whose listing the action read to the end.
-    listed: Vec<(PathBuf, BTreeSet<OsString>)>,
+    st: State,
     procs: HashMap<Pid, Proc>,
-    pids: BTreeSet<i32>,
-    renamed_to: Vec<PathBuf>,
 }
 
 fn errno_of(rval: i64) -> Option<i32> {
     (-4095..0).contains(&rval).then_some((-rval) as i32)
 }
 
+/// Kernel-resolved forms of `p`, taken now (see [`Real`]).
+fn real_of(p: &Path) -> Real {
+    if !has_dotdot(p) {
+        return Real::default();
+    }
+    Real {
+        whole: std::fs::canonicalize(p).ok(),
+        parent: real_parent(p),
+    }
+}
+
+fn is_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
 impl<'a> Tracer<'a> {
     fn taint(&mut self, kind: TaintKind, detail: impl Into<String>) {
-        let t = Taint {
-            kind,
-            detail: detail.into(),
-        };
-        if self.taint_set.insert(t.clone()) {
-            self.taints.push(t);
-        }
+        self.st.taint(kind, detail);
     }
 
     fn was_written(&self, p: &Path) -> bool {
-        self.written_set.contains(p)
-            || (has_dotdot(p) && real_parent(p).is_some_and(|r| self.written_real.contains(&r)))
-            // Below a directory the action renamed into place (genrules'
-            // `mv temp/absl my_include_dir/`): the entries came with it. A
-            // renamed *input* directory already taints the action.
-            || p.ancestors().skip(1).any(|a| self.renamed_dirs.contains(a))
+        self.st.was_written(p, &real_of(p))
     }
 
-    /// Call before `write` for a whole replacement of `p`.
     fn replace(&mut self, p: &Path) {
-        if !self.written_set.contains(p) {
-            self.replaced.insert(p.to_path_buf());
-        }
+        self.st.replace(p);
     }
 
     fn write(&mut self, p: PathBuf) {
-        if self.written_set.insert(p.clone()) {
-            if let Some(r) = real_parent(&p) {
-                self.written_real.insert(r);
-            }
-            self.written.push(p);
-        }
+        let r = real_parent(&p);
+        self.st.write(p, r);
     }
 
-    /// Record an observation, unless the action already wrote the path
-    /// (then it is reading its own output, which is not an input).
     fn observe(&mut self, path: &Path, follow: bool, r: std::io::Result<Observation>) {
-        if self.was_written(path) {
-            return;
-        }
-        // `d/..` names a directory, not an entry of its parent: resolve it
-        // whole (proto0.tmp/com/google/.. after mkdir -p of the scratch tree).
-        let real = has_dotdot(path).then(|| std::fs::canonicalize(path).ok()).flatten();
-        if real
-            .as_ref()
-            .is_some_and(|r| self.written_set.contains(r) || self.written_real.contains(r))
-        {
-            return;
-        }
-        match r {
-            Ok(obs) => {
-                let rd = Read {
-                    path: path.to_path_buf(),
-                    follow,
-                    obs,
-                };
-                if self.read_set.insert(rd.clone()) {
-                    if let Some(r) = real {
-                        self.read_real.insert(self.reads.len(), r);
-                    }
-                    self.reads.push(rd);
-                }
-            }
-            Err(e) => self.taint(TaintKind::Unobservable, format!("{}: {e}", path.display())),
-        }
+        self.st.observe(path, follow, r, &real_of(path));
     }
 
     fn observe_file(&mut self, path: &Path, follow: bool) {
@@ -566,7 +511,7 @@ impl<'a> Tracer<'a> {
                 if *exchange {
                     self.observe_file(to, false);
                 }
-                if !self.was_written(from) && std::fs::symlink_metadata(from).is_ok_and(|m| m.is_dir()) {
+                if !self.was_written(from) && is_dir(from) {
                     self.taint(TaintKind::InputDirMoved, from.display().to_string());
                 }
             }
@@ -586,7 +531,7 @@ impl<'a> Tracer<'a> {
                 let follow = f & O_NOFOLLOW == 0;
                 let writes = f & O_ACCMODE != O_RDONLY || f & (O_CREAT | O_TRUNC) != 0;
                 if ok {
-                    self.listings.remove(&(tid, rval as i32));
+                    self.st.fd_opened((tid.as_raw(), rval as i32));
                     if writes {
                         if f & (O_TRUNC | O_EXCL) != 0 {
                             self.replace(&path);
@@ -617,26 +562,18 @@ impl<'a> Tracer<'a> {
             }
             Op::Chdir { path } => self.observe_kind(&path, true),
             Op::Getdents { fd, dir, buf, legacy } => {
-                let key = (tid, fd);
+                let key = (tid.as_raw(), fd);
                 if rval > 0 {
                     let bytes = mem::read_bytes(tid, buf, rval as usize);
-                    let names = mem::dirent_names(&bytes, legacy);
-                    self.listings
-                        .entry(key)
-                        .or_insert_with(|| (dir, Vec::new()))
-                        .1
-                        .extend(names);
+                    self.st.listing(key, dir, Some(mem::dirent_names(&bytes, legacy)));
                 } else if rval == 0 {
-                    let (dir, names) = self.listings.remove(&key).unwrap_or((dir, Vec::new()));
-                    if !self.was_written(&dir) {
-                        self.listed.push((dir, names.into_iter().collect()));
-                    }
+                    self.st.listing(key, dir, None);
                 }
             }
             Op::Create { path } => {
                 if ok {
-                    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-                        self.made_dirs.insert(path.clone());
+                    if is_dir(&path) {
+                        self.st.made_dir(path.clone());
                     }
                     self.write(path);
                 } else if err == Some(EEXIST) {
@@ -658,13 +595,8 @@ impl<'a> Tracer<'a> {
                     self.replace(&to);
                     self.write(from);
                     self.write(to.clone());
-                    if std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_dir()) {
-                        if let Ok(r) = std::fs::canonicalize(&to) {
-                            self.renamed_dirs.insert(r);
-                        }
-                        self.renamed_dirs.insert(to.clone());
-                    }
-                    self.renamed_to.push(to);
+                    let to_dir = is_dir(&to).then(|| std::fs::canonicalize(&to).ok());
+                    self.st.renamed(to, to_dir);
                 }
             }
             Op::Modify { path, .. } => {
@@ -680,77 +612,6 @@ impl<'a> Tracer<'a> {
             Op::Done => {}
         }
     }
-
-    fn finish(mut self, exit: Exit) -> Trace {
-        // Listings read to the end: names the action itself wrote are removed,
-        // matching what observe::verify does at lookup time.
-        let listed = std::mem::take(&mut self.listed);
-        for (dir, names) in listed {
-            let kept: Vec<&OsString> = names
-                .iter()
-                .filter(|n| !self.written_set.contains(&dir.join(n)))
-                .collect();
-            let obs = Observation::Dir {
-                listing: listing_digest(kept.into_iter().map(|n| n.as_os_str())),
-            };
-            self.observe(&dir, true, Ok(obs));
-        }
-        // Listings abandoned part-way: fall back to the full current listing,
-        // which is at least as specific as what the action saw.
-        let partial: Vec<PathBuf> = self.listings.drain().map(|(_, (d, _))| d).collect();
-        for dir in partial {
-            let written = self.written_set.clone();
-            let r = observe::observe_dir(&dir, &|p| written.contains(p));
-            self.observe(&dir, true, r);
-        }
-        // "Directory D exists / is absent", where the action wrote below D
-        // or created D itself: whatever D's prior state, the action ends with
-        // D a directory, and replay creates it. Dropping these keeps scratch
-        // roots (sbox's out/soong/.temp/sbox, `mkdir -p` of an output dir)
-        // and undeclared scratch dirs that survive a clean (zipsync's
-        // aapt2/reszip/<name>.flata) out of the key. A different listing of
-        // D is still a miss.
-        let mut ancestors: HashSet<&Path> = self.made_dirs.iter().map(PathBuf::as_path).collect();
-        for w in self.written_set.iter().chain(self.written_real.iter()) {
-            ancestors.extend(w.ancestors().skip(1));
-        }
-        let reads: Vec<Read> = self
-            .reads
-            .iter()
-            .enumerate()
-            .filter(|(i, r)| {
-                let dir_state = matches!(
-                    r.obs,
-                    Observation::Absent
-                        | Observation::Kind { kind: FileKind::Dir }
-                        | Observation::Stat {
-                            kind: FileKind::Dir,
-                            ..
-                        }
-                );
-                let key = self.read_real.get(i).map(PathBuf::as_path).unwrap_or(&r.path);
-                // "x was absent", where the action then created x whole
-                // (rustc's undeclared `.d.raw`): had x existed, it would
-                // have been replaced the same way. Existence, stat and
-                // content of x stay in the record (`rm x` vs `rm -f x`).
-                let absent_then_created = r.obs == Observation::Absent && self.replaced.contains(&r.path);
-                !(dir_state && ancestors.contains(key)) && !absent_then_created
-            })
-            .map(|(_, r)| r.clone())
-            .collect();
-        Trace {
-            exit,
-            reads,
-            written: self.written,
-            taints: self.taints,
-            renamed_to: self.renamed_to,
-            pids: self.pids,
-        }
-    }
-}
-
-fn has_dotdot(p: &Path) -> bool {
-    p.components().any(|c| c == std::path::Component::ParentDir)
 }
 
 /// `p` with its parent directory resolved by the kernel (the last component
@@ -773,6 +634,25 @@ fn cstring(s: &std::ffi::OsStr) -> Result<CString> {
 
 /// Run `cmd` under the tracer until it and all its descendants exit.
 pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
+    Ok(trace_impl(cmd, hc, None)?.0)
+}
+
+/// Dual mode (M2 validation): one execution, recorded by ptrace and by the
+/// eBPF backend at once. The eBPF backend takes its reads from the kernel
+/// events as usual; its write-type syscalls stop in ptrace instead of a
+/// seccomp notification (USER_NOTIF would take precedence over ptrace's
+/// TRACE), at the same point and with the same entry-time observations.
+/// Returns (ptrace, eBPF).
+pub fn trace_dual(cmd: &Command, hc: &HashCache) -> Result<(Trace, Trace)> {
+    let (p, e) = trace_impl(cmd, hc, Some(ebpf::events()?))?;
+    Ok((p, e.expect("dual")))
+}
+
+fn trace_impl(
+    cmd: &Command,
+    hc: &HashCache,
+    dual: Option<Box<dyn rfs_ebpf::Events>>,
+) -> Result<(Trace, Option<Trace>)> {
     // Everything the child needs is allocated before fork.
     let argv: Vec<CString> = cmd.argv.iter().map(|a| cstring(a)).collect::<Result<_>>()?;
     let envp: Vec<CString> = cmd
@@ -835,25 +715,22 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
 
     let mut t = Tracer {
         hc,
-        reads: Vec::new(),
-        read_set: HashSet::new(),
-        written: Vec::new(),
-        written_set: HashSet::new(),
-        written_real: HashSet::new(),
-        read_real: HashMap::new(),
-        replaced: HashSet::new(),
-        renamed_dirs: HashSet::new(),
-        made_dirs: HashSet::new(),
-        taints: Vec::new(),
-        taint_set: HashSet::new(),
-        listings: HashMap::new(),
-        listed: Vec::new(),
+        st: State::default(),
         procs: HashMap::new(),
-        pids: BTreeSet::new(),
-        renamed_to: Vec::new(),
     };
     t.procs.insert(child, Proc::default());
-    t.pids.insert(child.as_raw());
+    t.st.pids.insert(child.as_raw());
+    let mut dual = match dual {
+        Some(mut events) => {
+            if let Err(e) = events.track(child.as_raw()) {
+                let _ = nix::sys::signal::kill(child, Signal::SIGKILL);
+                let _ = waitpid(child, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD));
+                return Err(e);
+            }
+            Some(ebpf::Backend::new(hc, events, child))
+        }
+        None => None,
+    };
     ptrace::cont(child, None)?;
 
     // __WNOTHREAD: only our own tracees, so several tracers can run in one
@@ -870,7 +747,7 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         };
     };
 
-    let r = trace_loop(&mut t, child, &mut exit, resume);
+    let r = trace_loop(&mut t, &mut dual, child, &mut exit, resume);
     if let Err(e) = r {
         // Don't leave tracees stopped: nobody would reap them, and whoever
         // holds their pipes (rfs-exec's tee threads) would wait forever.
@@ -885,16 +762,24 @@ pub fn trace(cmd: &Command, hc: &HashCache) -> Result<Trace> {
         return Err(e);
     }
     let exit = exit.context("root process exit status never seen")?;
-    Ok(t.finish(exit))
+    let second = match dual {
+        Some(d) => Some(d.finish(exit)?),
+        None => None,
+    };
+    Ok((t.st.finish(exit), second))
 }
 
 fn trace_loop(
     t: &mut Tracer,
+    dual: &mut Option<ebpf::Backend>,
     child: Pid,
     exit: &mut Option<Exit>,
     resume: impl Fn(&Tracer, Pid, Option<Signal>),
 ) -> Result<()> {
     loop {
+        if let Some(d) = dual.as_mut() {
+            d.pump()?;
+        }
         let status = match waitpid(None, Some(WaitPidFlag::__WALL | WaitPidFlag::__WNOTHREAD)) {
             Ok(s) => s,
             Err(nix::errno::Errno::ECHILD) => break,
@@ -912,6 +797,11 @@ fn trace_loop(
                     );
                     resume(t, pid, None);
                     continue;
+                }
+                if let Some(d) = dual.as_mut() {
+                    if seccomp::notifies(info.arch, info.data[0], &info.data[1..7]) {
+                        d.stop(pid, &info)?;
+                    }
                 }
                 let op = t.on_entry(pid, &info);
                 if !matches!(op, Op::Done) {
@@ -935,7 +825,7 @@ fn trace_loop(
                 // ESRCH: killed in the stop; the new child is reported on its own.
                 let Ok(new) = ptrace::getevent(pid) else { continue };
                 let new = Pid::from_raw(new as i32);
-                t.pids.insert(new.as_raw());
+                t.st.pids.insert(new.as_raw());
                 t.procs.entry(new).or_insert(Proc {
                     pending: None,
                     fresh: true,
@@ -960,7 +850,7 @@ fn trace_loop(
                     // Initial stop of an auto-attached child, before or after
                     // the parent's fork event.
                     (None, Signal::SIGSTOP) => {
-                        t.pids.insert(pid.as_raw());
+                        t.st.pids.insert(pid.as_raw());
                         t.procs.insert(pid, Proc::default());
                         resume(t, pid, None);
                     }
@@ -987,4 +877,77 @@ fn trace_loop(
         }
     }
     Ok(())
+}
+
+/// Which tracer records an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// ptrace + seccomp (M0): the reference.
+    Ptrace,
+    /// eBPF reads + seccomp user notification for writes (M2). Needs
+    /// CAP_BPF + CAP_PERFMON, or `rfs-traced`.
+    Ebpf,
+    /// Both on the same execution ([`trace_dual`]); ptrace's trace is the
+    /// one recorded.
+    Dual,
+}
+
+impl Backend {
+    /// `RFS_TRACER=ptrace|ebpf|dual`; ptrace when unset.
+    pub fn from_env() -> Result<Backend> {
+        match std::env::var("RFS_TRACER").as_deref() {
+            Err(_) | Ok("") | Ok("ptrace") => Ok(Backend::Ptrace),
+            Ok("ebpf") => Ok(Backend::Ebpf),
+            Ok("dual") => Ok(Backend::Dual),
+            Ok(other) => bail!("RFS_TRACER={other}: expected ptrace, ebpf or dual"),
+        }
+    }
+}
+
+/// Run `cmd` under the chosen tracer.
+pub fn trace_with(backend: Backend, cmd: &Command, hc: &HashCache) -> Result<Trace> {
+    match backend {
+        Backend::Ptrace => trace(cmd, hc),
+        Backend::Ebpf => ebpf::trace(cmd, hc),
+        Backend::Dual => Ok(trace_dual(cmd, hc)?.0),
+    }
+}
+
+/// Differences between two traces of the same execution (dual mode), as
+/// (what, path or detail) pairs; empty when they agree.
+pub fn diff(ptrace: &Trace, ebpf: &Trace) -> Vec<(String, String)> {
+    use std::collections::BTreeSet;
+    let mut out = Vec::new();
+    let reads = |t: &Trace| -> BTreeSet<String> { t.reads.iter().map(|r| serde_json::to_string(r).unwrap()).collect() };
+    let (rp, re) = (reads(ptrace), reads(ebpf));
+    out.extend(
+        rp.difference(&re)
+            .map(|r| ("read missed by ebpf".to_string(), r.clone())),
+    );
+    out.extend(re.difference(&rp).map(|r| ("read only in ebpf".to_string(), r.clone())));
+    let written = |t: &Trace| -> BTreeSet<PathBuf> { t.written.iter().cloned().collect() };
+    let (wp, we) = (written(ptrace), written(ebpf));
+    out.extend(
+        wp.difference(&we)
+            .map(|p| ("write missed by ebpf".to_string(), p.display().to_string())),
+    );
+    out.extend(
+        we.difference(&wp)
+            .map(|p| ("write only in ebpf".to_string(), p.display().to_string())),
+    );
+    let taints =
+        |t: &Trace| -> BTreeSet<String> { t.taints.iter().map(|t| format!("{:?}: {}", t.kind, t.detail)).collect() };
+    let (tp, te) = (taints(ptrace), taints(ebpf));
+    out.extend(
+        tp.difference(&te)
+            .map(|t| ("taint missed by ebpf".to_string(), t.clone())),
+    );
+    out.extend(
+        te.difference(&tp)
+            .map(|t| ("taint only in ebpf".to_string(), t.clone())),
+    );
+    if ptrace.exit != ebpf.exit {
+        out.push(("exit".to_string(), format!("{:?} vs {:?}", ptrace.exit, ebpf.exit)));
+    }
+    out
 }

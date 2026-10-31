@@ -1,0 +1,93 @@
+{
+  "exit": {
+    "code": 0
+  },
+  "reads": [
+    {
+      "follow": false,
+      "obs": {
+        "hash": "32684bfa28c0c84d6f210511aace0efc5171c7889148ba89208d5aa29705fa98",
+        "t": "file"
+      },
+      "path": "$T/a"
+    },
+    {
+      "follow": false,
+      "obs": {
+        "hash": "3d1d92230feb6db469532f26d9e2d7ab2b9a7982924c2706ac5a89679756e6bf",
+        "t": "file"
+      },
+      "path": "$T/src"
+    },
+    {
+      "follow": false,
+      "obs": {
+        "hash": "9f9524ca18c0cc03aef1a0b84faed9375e5d19575e9328e65fea72991f0f58cf",
+        "t": "file"
+      },
+      "path": "$T/b"
+    },
+    {
+      "follow": false,
+      "obs": {
+        "hash": "f0885987d179381c18dda9107fb07d157e0c44d2910104f3ccb50f5a8be6b582",
+        "t": "file"
+      },
+      "path": "$T/lnk_src"
+    },
+    {
+      "follow": false,
+      "obs": {
+        "kind": "dir",
+        "t": "kind"
+      },
+      "path": "$T/indir"
+    },
+    {
+      "follow": false,
+      "obs": {
+        "kind": "file",
+        "t": "kind"
+      },
+      "path": "$T/del"
+    },
+    {
+      "follow": false,
+      "obs": {
+        "t": "absent"
+      },
+      "path": "$T/absent"
+    },
+    {
+      "follow": true,
+      "obs": {
+        "hash": "6ea4d403dd7d46f7a4b9b9e5070926e03ddd169ae16eabc6814771b569584de3",
+        "t": "file"
+      },
+      "path": "$T/m"
+    }
+  ],
+  "renamed_to": [
+    "$T/dst",
+    "$T/b",
+    "$T/outd",
+    "$T/moved"
+  ],
+  "taints": [
+    "input_dir_moved"
+  ],
+  "written": [
+    "$T/del",
+    "$T/src",
+    "$T/dst",
+    "$T/a",
+    "$T/b",
+    "$T/hard",
+    "$T/m",
+    "$T/tmpd",
+    "$T/tmpd/x",
+    "$T/outd",
+    "$T/indir",
+    "$T/moved"
+  ]
+}

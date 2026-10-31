@@ -22,6 +22,8 @@
 //! | `RFS_ENV_ALLOW`     | `,`-separated env vars passed to actions (see [`DEFAULT_ENV_ALLOW`]) |
 //! | `RFS_HOST_PREFIXES` | `:`-separated host allowlist (see [`DEFAULT_HOST_PREFIXES`]) |
 //! | `RFS_VERBOSE=1`     | print one line per action to stderr |
+//! | `RFS_TRACER`        | `ptrace` (default), `ebpf` or `dual` (M2; see docs/m2-design.md) |
+//! | `RFS_TRACED`        | `rfs-traced` socket (default `/run/rfs-traced.sock` if present) |
 //!
 //! Every decision is appended to `<store>/log/exec.jsonl`.
 
@@ -229,6 +231,34 @@ impl Ctx {
         }
     }
 
+    /// `<store>/log/dual.jsonl`: one line per action, `diffs` empty when the
+    /// two tracers agreed.
+    /// `t` without the reads and writes the policy drops (the JVM's
+    /// hsperfdata, the action's own /proc, ...): they never reach a record,
+    /// so differences in them don't matter to dual mode.
+    fn recorded_part(&self, t: &rfs_trace::Trace) -> rfs_trace::Trace {
+        let mut t = t.clone();
+        t.reads
+            .retain(|r| self.policy.classify_read(&r.path, &r.obs, &t.pids) != Class::Drop);
+        let pids = t.pids.clone();
+        t.written
+            .retain(|w| self.policy.classify_write(w, &pids) != Class::Drop);
+        t
+    }
+
+    fn log_dual(&self, diffs: &[(String, String)]) {
+        let v = json!({
+            "key0": self.key0,
+            "rule": self.args.rule,
+            "outs": self.args.outs,
+            "agree": diffs.is_empty(),
+            "diffs": diffs.iter().map(|(k, d)| json!({"kind": k, "detail": d})).collect::<Vec<_>>(),
+        });
+        if let Err(e) = self.store.log("dual", &v) {
+            eprintln!("rfs-exec: writing dual log: {e:#}");
+        }
+    }
+
     /// First record under key0 whose reads all still hold, or the first
     /// mismatching path of the newest record (for the log).
     fn lookup(&self) -> (Option<ActionRecord>, Option<PathBuf>) {
@@ -387,7 +417,15 @@ impl Ctx {
             stdout: Some(out_w.as_raw_fd()),
             stderr: Some(err_w.as_raw_fd()),
         };
-        let traced = rfs_trace::trace(&cmd, &self.store.hashes);
+        let traced = rfs_trace::Backend::from_env().and_then(|b| match b {
+            // M2 validation: record with ptrace, log every difference the
+            // eBPF backend saw on the same execution.
+            rfs_trace::Backend::Dual => rfs_trace::trace_dual(&cmd, &self.store.hashes).map(|(p, e)| {
+                self.log_dual(&rfs_trace::diff(&self.recorded_part(&p), &self.recorded_part(&e)));
+                p
+            }),
+            b => rfs_trace::trace_with(b, &cmd, &self.store.hashes),
+        });
         drop(out_w);
         drop(err_w);
         let stdout = t_out.join().unwrap_or_default();

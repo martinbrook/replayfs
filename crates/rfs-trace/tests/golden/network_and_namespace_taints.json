@@ -1,0 +1,13 @@
+{
+  "exit": {
+    "code": 0
+  },
+  "reads": [],
+  "renamed_to": [],
+  "taints": [
+    "namespace",
+    "network",
+    "unix_connect"
+  ],
+  "written": []
+}
