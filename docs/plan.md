@@ -90,7 +90,7 @@ The obvious approach is to let the FUSE daemon record accesses. On its own, that
 
 ### 3.2 Virtual tree and FUSE daemon (`rfsd`)
 
-- **Base layer:** immutable, built from the repo manifest. A tree of Git trees for each project, holding per inode the path, mode, size and Git OID. The metadata of the whole AOSP tree, about 1M entries, sits in an mmap'd index (e.g. `rkyv` or an LMDB file), so creating a checkout means writing this index, not files.
+- **Base layer:** immutable, built from the repo manifest. A tree of Git trees for each project, holding per inode the path, mode, size and Git OID. The metadata of the whole AOSP tree, sized for at least 1.7M entries (the file count SourceFS quotes for current AOSP), sits in an mmap'd index (e.g. `rkyv` or an LMDB file), so creating a checkout means writing this index, not files. Reference point: SourceFS reports 2.1 GB for a virtual AOSP 16 checkout, metadata plus `.git` (their figure, not measured here).
 - **Upper layer:** a real directory on local disk or tmpfs that holds edits and `out/`. Copy-up on write, plus whiteouts for deletes, as in overlayfs.
 - **Replayed-output layer:** virtual inodes in `out/` that point at CAS blobs and are materialized only on open.
 - **FUSE:** use the `fuser` crate if its passthrough support is mature by then; otherwise, raw `/dev/fuse`.
@@ -100,6 +100,7 @@ The obvious approach is to let the FUSE daemon record accesses. On its own, that
   - Note that registering a passthrough backing file currently needs `CAP_SYS_ADMIN`.
 - **Fetch path:** open → is the blob in the local CAS? → otherwise fetch from the Git server (a blobless partial clone acting as promisor) or the remote CAS. Parallel prefetch for whole directories when a burst of opens hits them.
 - **Write path:** hash upper-layer files on `release()` and cache `(inode, mtime, size) → hash`, so input checks don't rehash.
+- **Fixed mount path:** every checkout is mounted at the same path (e.g. `/rfs/src`) inside its own mount namespace, so several checkouts can share one store and records replay across checkouts and machines without rewriting paths (decision D6).
 
 ### 3.3 Git integration
 
@@ -140,12 +141,13 @@ The obvious approach is to let the FUSE daemon record accesses. On its own, that
 |---|---|---|---|
 | **M0** | Memoizing Ninja on a real filesystem | patched ninja + `rfs-exec` + ptrace tracer + local store | Small CMake project, then one AOSP module: a clean rebuild replays 100% of actions with bit-identical outputs. Touching a header reruns exactly the actions `ninja -t query` predicts. |
 | **M1** | Full AOSP on a real filesystem | coverage report of uncacheable actions | ≥ 95% of the ~200k actions cacheable. Replayed `out/` matches a clean build (diffoscope, using the AOSP-on-BuildStream baselines). |
+| **M1+** | Replay speed | replay profile, hash-cache seeding, soong_ui analysis timing | Profile of a full-droid replay split into input hashing, `rfs-exec` spawn, output materialization and Ninja graph load. Outputs materialized from the store seed the hash cache. Time for soong_ui analysis of an unchanged tree measured. |
 | **M2** | eBPF tracer | cgroup-scoped eBPF recorder | Event sets agree with the ptrace tracer on a full build. Tracing overhead < 10% on a miss-only build. |
-| **M3** | Virtual checkout (FUSE, read-only base + upper) | `rfsd`, manifest import, lazy fetch, passthrough | `repo init`+checkout in < 2 min. A full normal build on replayfs within 10% of the native build time. |
-| **M4** | Lazy outputs | replayed-output layer | Full-replay AOSP build: only the touched files are materialized, disk use in the tens of GB rather than hundreds. |
+| **M3** | Virtual checkout (FUSE, read-only base + upper) | `rfsd`, manifest import, lazy fetch, passthrough | `repo init`+checkout in < 2 min. A full normal build on replayfs within 10% of the native build time. Full-droid replay (100% hits, excluding Soong analysis) under 15 min on the build VM. |
+| **M4** | Lazy outputs | replayed-output layer | Full-replay AOSP build: only the touched files are materialized, disk use in the tens of GB rather than hundreds. Replay time still meets the M3 target. |
 | **M5** | Git integration | partial-clone `.git`, fsmonitor hook | `git status`/`commit`/`rebase` behave normally. `repo sync` swaps the base without a re-download. |
-| **M6** | Shared cache | REAPI CAS/AC mapping on Buildbarn | Machine B replays a build recorded on machine A. Provenance rules enforced. |
-| **M7** | Hardening | GC, `rfs explain`, audits, metrics | Determinism-audit dashboard. Crash/restart recovery of `rfsd` without corrupting the upper layer. |
+| **M6** | Shared cache | REAPI CAS/AC mapping on Buildbarn | Machine B replays a build recorded on machine A. Provenance rules enforced. Benchmark reports hit rate and wall time for both a full replay and a realistic incremental build (record at commit A, build after about a week of `repo sync`). |
+| **M7** | Hardening | GC, `rfs explain`, audits, metrics | Determinism-audit dashboard. Crash/restart recovery of `rfsd` without corrupting the upper layer. A record run killed mid-build and restarted replays every completed action, with all outputs bit-identical to a clean build. |
 
 **Why M0 comes first:** replay correctness is the hard, risky part, and it doesn't need the filesystem at all. If memoized Ninja on plain ext4 isn't correct and fast, the virtual FS won't fix that.
 
@@ -155,11 +157,13 @@ The obvious approach is to let the FUSE daemon record accesses. On its own, that
 
 1. **Tracking completeness:** stats, negative lookups, `readdir` and `realpath` storms. Mitigation: two tracers that are cross-checked against each other (M2).
 2. **Action identity:** argv often contains absolute paths, so different checkout roots produce different keys. Rewrite the tree root to a placeholder in `key0`, or mount every checkout at a fixed path inside a mount namespace.
-3. **mtime semantics:** Ninja and Soong both rely on mtimes, and Soong's own bootstrap steps (`soong_build`, Kati) may not go through Ninja at all. They need separate handling, or accept running them.
+3. **mtime semantics:** Ninja and Soong both rely on mtimes, and Soong's own bootstrap steps (`soong_build`, Kati) may not go through Ninja at all. They need separate handling, or accept running them. Measure soong_ui analysis on an unchanged tree first (M1+); replay `soong_build`/Kati only if it costs minutes, because a missed input there silently produces a wrong build graph.
 4. **Large-output actions:** for example, `.img` packaging. Replaying those means fetching GB blobs, and lazy materialization doesn't help if the next step reads them.
 5. **Soong genrules already in nsjail/sbox:** nested sandboxes have to work with the cgroup/eBPF scheme.
 6. **FUSE daemon as single point of failure:** a crash kills every build. Keep the state in the index and upper layer so a restart is cheap.
 7. **Privileges:** passthrough and eBPF both need root today. Fine for CI and a single workstation, but this needs a story for shared dev machines.
+8. **Hash-cache seeding (M1+):** an entry that survives a content change with the same `(dev, ino, size, mtime_ns, ctime_ns)` gives a stale hit. Needs a forged ctime or a filesystem with coarse timestamps: check timestamp granularity at startup and disable the cache if it's coarse. Seed only after the output is renamed into its final place, keyed on its final stat.
+9. **Interrupted record runs (M7):** a record committed before all its outputs are stored, or a half-written output, would replay wrong bytes. Records must be written atomically after their outputs are in the store; the resume test checks it.
 
 ---
 
@@ -176,5 +180,5 @@ The obvious approach is to let the FUSE daemon record accesses. On its own, that
 - [x] Ptrace-only for M0, or go straight to eBPF? **Ptrace + seccomp for M0** (see [decisions.md](decisions.md#d1)).
 - [x] Ninja patch vs. a `/bin/sh` shim as the action hook. **Ninja patch** (see [decisions.md](decisions.md#d2)).
 - [ ] Use Buildbarn from day one, or keep a local store until M6.
-- [ ] Fixed mount path vs. root-rewriting for action identity.
+- [x] Fixed mount path vs. root-rewriting for action identity. **Fixed mount path per checkout** (see [decisions.md](decisions.md#d6)).
 - [x] Whether ART/Java steps are in scope for M1 or frozen as in the BuildStream work. **In scope, on a scoped target on martin's PC** (see [decisions.md](decisions.md#d3)).
