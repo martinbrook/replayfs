@@ -55,6 +55,18 @@ eBPF can't stop a task, so it can't hash an input right before the action destro
 
 **Milestone:** M2. **Decided by martin 2026-10-31.** V4 measured eBPF-only record of full droid at +20.8% over a plain build on the same disk and -j32 (20,259 s vs 16,763 s; ptrace was about +55%). That figure includes hashing and storing outputs, not only tracing. Every cache miss pays it, but after an edit that is the rebuilt modules only, and a full seed (CI, M6) has nobody waiting on it. Accepted for M2; revisit in M7 hardening. The tracer vs store split was not measured.
 
+<a id="d6"></a>
+
+## D6. Action identity: fixed mount path per checkout
+
+**Milestone:** M3 (decided ahead of it). **Decided:** 2026-10-31 by martin.
+
+Every checkout is mounted at one fixed path inside its own mount namespace; records keep absolute paths (C6) and no root rewriting is done. This lets several checkouts share one store, which SourceFS presents as a headline feature (switching between codebases instantly).
+
+**Why:** rewriting has to find the checkout root wherever it is embedded, including inside outputs. A fixed path needs no rewriting at all.
+
+**Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
+
 ## Choices made while building M0
 
 These fill gaps in the plan. Three of them contradict the plan as written and are flagged.
@@ -97,7 +109,7 @@ Under Ninja, argv[0] is always `/bin/sh`, so hashing it (plan 3.4) identifies no
 
 ### C6. Absolute paths in records
 
-Records store absolute paths, so they only replay in the same checkout location. Plan 7's "fixed mount path vs. root rewriting" is still open; M0 does neither.
+Records store absolute paths, so they only replay in the same checkout location. Plan 7's "fixed mount path vs. root rewriting" is now decided: fixed path (D6, from M3). M0 to M2 run in one location.
 
 ### C7. Network: uncacheable on use, not on socket creation (contradicts plan 3.5)
 
@@ -142,6 +154,5 @@ Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git
 ## Still open (plan section 7)
 
 - Buildbarn from day one vs. local store until M6. M0 uses the local store.
-- Fixed mount path vs. root rewriting (see C6).
 
 Plan section 0/4 says ~200k actions; AOSP 15 `sdk_car_x86_64` droid is 131k (see [m1.md](m1.md)).
