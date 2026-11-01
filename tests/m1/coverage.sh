@@ -25,8 +25,8 @@
 #            replay-only run against a finished run's store and steps/. Its
 #            files go to WORK/replay-RUN/ (RUN defaults to the date) so the
 #            first run's are kept. Needs the first run's keep.tar.
-#   RFS_SEED_HASHCACHE=1  rfs-exec seeds the hash cache with replayed
-#            outputs (M1+, plan risk 8)
+#   RFS_SEED_HASHCACHE=0  rfs-exec doesn't seed the hash cache with
+#            replayed outputs (on by default, decisions D7)
 #   SKIP_SOONG=1  reuse the Ninja files from a previous run
 #   OUT_DIR  build output dir, relative to TOP (default out); another name
 #            keeps an existing out/ untouched

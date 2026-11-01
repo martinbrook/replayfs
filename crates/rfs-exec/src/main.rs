@@ -24,7 +24,7 @@
 //! | `RFS_VERBOSE=1`     | print one line per action to stderr |
 //! | `RFS_TRACER`        | `ptrace` (default), `ebpf` or `dual` (M2; see docs/m2-design.md) |
 //! | `RFS_TRACED`        | `rfs-traced` socket (default `/run/rfs-traced.sock` if present) |
-//! | `RFS_SEED_HASHCACHE=1` | seed the hash cache with replayed outputs (M1+, plan risk 8; off by default) |
+//! | `RFS_SEED_HASHCACHE=0` | don't seed the hash cache with replayed outputs (on by default, decisions D7) |
 //!
 //! Each log line carries a `prof` object (M1+ replay profile): time and
 //! counts per phase, see [`Prof`].
@@ -409,7 +409,7 @@ impl Ctx {
 
     fn replay(&self, rec: &ActionRecord) -> Result<i32> {
         let t = Instant::now();
-        let seed = env_flag("RFS_SEED_HASHCACHE");
+        let seed = std::env::var_os("RFS_SEED_HASHCACHE").is_none_or(|v| v != "0");
         let mut seeds: Vec<(&Path, &Digest)> = Vec::new();
         let (mut files, mut copied) = (0, 0);
         let umask = unsafe {
