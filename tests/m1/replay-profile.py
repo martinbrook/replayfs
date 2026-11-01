@@ -47,6 +47,7 @@ def main(argv):
     rules = collections.defaultdict(lambda: [0, 0, 0])  # rule -> [n, us, verify us]
     n = files = copied = seeded = rec_bytes = records = 0
     first = last = None
+    spans = []  # (start, end) of every action, for the concurrency timeline
     for line in open(path):
         if not line.strip():
             continue
@@ -61,6 +62,7 @@ def main(argv):
         start = end - total_us / 1e6
         first = start if first is None else min(first, start)
         last = end if last is None else max(last, end)
+        spans.append((start, end))
         v_us = sum(t for _, t in p["verify"].values())
         known = p["key0_us"] + p["records_us"] + v_us + p["replay_us"] + p["seed_us"]
         phase["key0 (hash argv[0])"] += p["key0_us"]
@@ -125,6 +127,27 @@ def main(argv):
     w("|---|---:|---:|---:|")
     for k, (cnt, t, v) in sorted(rules.items(), key=lambda kv: -kv[1][1])[:15]:
         w(f"| `{k}` | {cnt:,} | {fmt_s(t)} | {pct(v, t)} |")
+
+    if spans and jobs:
+        # Running actions per 60 s bucket (time-weighted), to tell idle slots
+        # (dependency chains, Ninja) from slow actions.
+        b = 60.0
+        nb = int(span // b) + 1
+        busy = [0.0] * nb
+        for st, en in spans:
+            i = int((st - first) // b)
+            while st < en and i < nb:
+                edge = first + (i + 1) * b
+                busy[i] += min(en, edge) - st
+                st, i = edge, i + 1
+        conc = [x / b for x in busy]
+        w("\n## Concurrency (running actions, 60 s buckets)\n")
+        for lo, hi in [(0, 1), (1, jobs // 4), (jobs // 4, jobs // 2), (jobs // 2, jobs - 1), (jobs - 1, jobs + 1)]:
+            m = sum(1 for c in conc if lo <= c < hi)
+            w(f"- {lo}-{hi} running: {m} min ({pct(m, nb)})")
+        tenth = max(1, nb // 10)
+        w("- by tenth of the build: " + ", ".join(
+            f"{sum(conc[i:i + tenth]) / len(conc[i:i + tenth]):.0f}" for i in range(0, nb, tenth)))
 
     if "--io" in opts:
         rows = [l.split("\t") for l in open(opts["--io"]) if l.strip() and not l.startswith("#")]
