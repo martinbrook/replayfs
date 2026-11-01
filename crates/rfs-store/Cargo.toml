@@ -9,8 +9,10 @@ license.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 libc.workspace = true
+memmap2 = "0.9"
 serde.workspace = true
 serde_json.workspace = true
+zstd = "0.13"
 
 [dev-dependencies]
 tempfile.workspace = true
