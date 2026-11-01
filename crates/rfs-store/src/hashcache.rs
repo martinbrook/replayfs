@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use std::sync::{Arc, OnceLock};
+
+use crate::hashindex::{Index, Key, DEFAULT_SLOTS};
 use crate::Digest;
 
 pub const MIN_AGE: Duration = Duration::from_secs(2);
@@ -84,9 +87,24 @@ fn ctime_of(m: &fs::Metadata) -> Duration {
     Duration::new(m.ctime().max(0) as u64, m.ctime_nsec().max(0) as u32)
 }
 
-#[derive(Clone, Debug)]
+/// Lookups go to the shared table ([`crate::hashindex`], M1+); entries of
+/// the old one-file-per-entry layout under `dir` are still read on a table
+/// miss and copied into the table, so an existing store keeps its cache.
+#[derive(Clone)]
 pub struct HashCache {
     dir: Option<PathBuf>,
+    index: Arc<OnceLock<Option<Index>>>,
+}
+
+impl std::fmt::Debug for HashCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HashCache").field("dir", &self.dir).finish()
+    }
+}
+
+fn index_key(hex: &str) -> Option<Key> {
+    let d = Digest::from_hex(hex)?;
+    d.0[..16].try_into().ok()
 }
 
 fn stat_key(m: &fs::Metadata) -> String {
@@ -131,15 +149,61 @@ pub(crate) fn atomic_write(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 impl HashCache {
     pub fn new(dir: PathBuf) -> HashCache {
-        HashCache { dir: Some(dir) }
+        HashCache {
+            dir: Some(dir),
+            index: Arc::default(),
+        }
     }
 
     pub fn disabled() -> HashCache {
-        HashCache { dir: None }
+        HashCache {
+            dir: None,
+            index: Arc::default(),
+        }
+    }
+
+    /// `<store>/hashindex`, opened on first use. If it can't be opened, the
+    /// cache falls back to per-file entries.
+    fn index(&self) -> Option<&Index> {
+        let dir = self.dir.as_ref()?;
+        self.index
+            .get_or_init(|| {
+                Index::open(dir.with_file_name("hashindex"), DEFAULT_SLOTS)
+                    .inspect_err(|e| eprintln!("rfs: hash index unavailable, using per-file cache: {e}"))
+                    .ok()
+            })
+            .as_ref()
     }
 
     fn entry(&self, key: &str) -> Option<PathBuf> {
         self.dir.as_ref().map(|d| d.join(&key[..2]).join(&key[2..]))
+    }
+
+    fn get(&self, key: &str) -> Option<Digest> {
+        let ik = index_key(key)?;
+        if let Some(i) = self.index() {
+            if let Some(d) = i.get(&ik) {
+                return Some(Digest(d));
+            }
+        }
+        let s = fs::read_to_string(self.entry(key)?).ok()?;
+        let d = Digest::from_hex(s.trim())?;
+        if let Some(i) = self.index() {
+            i.put(&ik, &d.0);
+        }
+        Some(d)
+    }
+
+    fn put(&self, key: &str, d: &Digest) -> bool {
+        match (self.index(), index_key(key)) {
+            (Some(i), Some(ik)) => {
+                i.put(&ik, &d.0);
+                true
+            }
+            _ => self
+                .entry(key)
+                .is_some_and(|e| atomic_write(&e, d.to_hex().as_bytes()).is_ok()),
+        }
     }
 
     /// Hash the content of a regular file (symlinks followed).
@@ -147,14 +211,10 @@ impl HashCache {
         let t = Instant::now();
         let before = fs::metadata(path)?;
         let key = stat_key(&before);
-        if let Some(e) = self.entry(&key) {
-            if let Ok(s) = fs::read_to_string(&e) {
-                if let Some(d) = Digest::from_hex(s.trim()) {
-                    LOOKUP_NS.fetch_add(ns(t), Ordering::Relaxed);
-                    HITS.fetch_add(1, Ordering::Relaxed);
-                    return Ok(d);
-                }
-            }
+        if let Some(d) = self.get(&key) {
+            LOOKUP_NS.fetch_add(ns(t), Ordering::Relaxed);
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(d);
         }
         LOOKUP_NS.fetch_add(ns(t), Ordering::Relaxed);
         let t = Instant::now();
@@ -162,12 +222,12 @@ impl HashCache {
         HASH_NS.fetch_add(ns(t), Ordering::Relaxed);
         HASHED_BYTES.fetch_add(before.size(), Ordering::Relaxed);
         MISSES.fetch_add(1, Ordering::Relaxed);
-        if let Some(e) = self.entry(&key) {
+        if self.dir.is_some() {
             // Only cache if nothing changed while hashing and the file is not
             // racily new.
             if let Ok(after) = fs::metadata(path) {
                 if stat_key(&after) == key && ctime_old_enough(&after) {
-                    let _ = atomic_write(&e, d.to_hex().as_bytes());
+                    self.put(&key, &d);
                 }
             }
         }
@@ -188,8 +248,9 @@ impl HashCache {
         if !m.is_file() || m.ctime_nsec() == 0 {
             return None;
         }
-        let e = self.entry(&stat_key(&m))?;
-        atomic_write(&e, d.to_hex().as_bytes()).ok()?;
+        if !self.put(&stat_key(&m), d) {
+            return None;
+        }
         SEEDED.fetch_add(1, Ordering::Relaxed);
         Some(ctime_of(&m))
     }

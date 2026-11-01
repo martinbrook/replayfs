@@ -16,8 +16,11 @@ pub const MAX_RECORDS_PER_KEY: usize = 8;
 ///
 /// ```text
 /// <root>/cas/ab/cdef...            blobs
-/// <root>/ac/ab/cdef.../<h>.json    ActionRecords for key0 abcdef...
-/// <root>/hashcache/ab/cdef...      stat-key -> content hash
+/// <root>/ac/ab/cdef.../<h>.json.zst  ActionRecords for key0 abcdef...
+///                                  (zstd JSON, h = BLAKE3 of the JSON;
+///                                  plain <h>.json from older stores is read too)
+/// <root>/hashindex                 stat-key -> content hash (shared table)
+/// <root>/hashcache/ab/cdef...      same, older one-file-per-entry layout (read only)
 /// <root>/log/<name>.jsonl          append-only logs (exec decisions, ...)
 /// ```
 #[derive(Clone, Debug)]
@@ -61,22 +64,38 @@ impl Store {
     pub fn put_record(&self, rec: &ActionRecord) -> Result<PathBuf> {
         let json = serde_json::to_vec(rec).context("serializing record")?;
         let dir = self.key_dir(&rec.key0);
-        let path = dir.join(format!("{}.json", Digest::of(&json).to_hex()));
-        atomic_write(&path, &json)?;
+        let path = dir.join(format!("{}.json.zst", Digest::of(&json).to_hex()));
+        atomic_write(&path, &compress_record(&json)?)?;
         self.prune(&dir);
         Ok(path)
     }
 
+    /// Record files under one key0, newest first. A record present both as
+    /// `.json` and `.json.zst` (a conversion interrupted between writing one
+    /// and deleting the other) is listed once.
     fn entries_newest_first(dir: &Path) -> Vec<PathBuf> {
         let mut v: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+            .filter(|e| record_stem(&e.path()).is_some())
             .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
             .collect();
         v.sort_by(|a, b| b.cmp(a));
-        v.into_iter().map(|(_, p)| p).collect()
+        let mut seen = std::collections::HashSet::new();
+        v.into_iter()
+            .map(|(_, p)| p)
+            .filter(|p| seen.insert(record_stem(p).unwrap().to_owned()))
+            .collect()
+    }
+
+    /// Every record file in the store (for the converter).
+    pub fn all_record_files(&self) -> impl Iterator<Item = PathBuf> {
+        let ls = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
+        ls(&self.root.join("ac"))
+            .flat_map(move |a| ls(&a).collect::<Vec<_>>())
+            .flat_map(move |k| ls(&k).collect::<Vec<_>>())
+            .filter(|p| record_stem(p).is_some())
     }
 
     fn prune(&self, dir: &Path) {
@@ -97,9 +116,9 @@ impl Store {
         let recs = Self::entries_newest_first(&self.key_dir(key0))
             .into_iter()
             .filter_map(|p| {
-                let b = fs::read(p).ok()?;
+                let b = fs::read(&p).ok()?;
                 bytes += b.len() as u64;
-                serde_json::from_slice(&b).ok()
+                serde_json::from_slice(&record_json(&p, b).ok()?).ok()
             })
             .collect();
         (recs, bytes)
@@ -119,6 +138,31 @@ impl Store {
             .write_all(&line)?;
         Ok(())
     }
+}
+
+/// zstd level for records: JSON with long repeated paths compresses well
+/// even at a fast level.
+const ZSTD_LEVEL: i32 = 3;
+
+pub fn compress_record(json: &[u8]) -> std::io::Result<Vec<u8>> {
+    zstd::bulk::compress(json, ZSTD_LEVEL)
+}
+
+/// The JSON of a record file, given its bytes.
+pub fn record_json(path: &Path, bytes: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    if path.extension().is_some_and(|e| e == "zst") {
+        zstd::stream::decode_all(&bytes[..])
+    } else {
+        Ok(bytes)
+    }
+}
+
+/// `<h>` for `<h>.json` or `<h>.json.zst`.
+pub fn record_stem(p: &Path) -> Option<&str> {
+    let n = p.file_name()?.to_str()?;
+    n.strip_suffix(".json.zst")
+        .or_else(|| n.strip_suffix(".json"))
+        .filter(|s| !s.starts_with('.'))
 }
 
 #[cfg(test)]
@@ -156,5 +200,23 @@ mod tests {
         let got = s.records(&k);
         assert_eq!(got.len(), MAX_RECORDS_PER_KEY);
         assert!(s.records(&Digest::of(b"other")).is_empty());
+    }
+
+    #[test]
+    fn plain_json_records_still_read() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::open(t.path()).unwrap();
+        let k = Digest::of(b"key");
+        let r = rec(k, 3);
+        let json = serde_json::to_vec(&r).unwrap();
+        let dir = s.key_dir(&k);
+        fs::create_dir_all(&dir).unwrap();
+        let h = Digest::of(&json).to_hex();
+        fs::write(dir.join(format!("{h}.json")), &json).unwrap();
+        assert_eq!(s.records(&k), vec![r.clone()]);
+        // Same record in both forms (interrupted conversion): listed once.
+        fs::write(dir.join(format!("{h}.json.zst")), compress_record(&json).unwrap()).unwrap();
+        assert_eq!(s.records(&k), vec![r]);
+        assert_eq!(s.all_record_files().count(), 2);
     }
 }
