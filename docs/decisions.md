@@ -67,6 +67,16 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d7"></a>
+
+## D7. Hash-cache seeding on by default
+
+**Milestone:** M1+ (P1). **Decided:** 2026-11-01 by martin.
+
+After a hit, `rfs-exec` writes each replayed output's blob digest into the hash cache, keyed on the file's final stat, and waits for the coarse clock to pass the newest ctime before it exits. `RFS_SEED_HASHCACHE=0` turns it off. Full-droid replay went from 7,824 s to 5,399 s with page caches dropped, and output hashes were identical across all 358,985 outputs (docs/m1.md, P1).
+
+**Replay-divergence risk:** a seeded entry is stale only if the same inode is rewritten in place, at the same size, within the same timestamp tick, before `rfs-exec` exits. Only a process that doesn't depend on the action could do that, and that also races in a clean build. Files with zero ctime nanoseconds (1–2 s timestamp filesystems) are not seeded (plan risk 8).
+
 ## Choices made while building M0
 
 These fill gaps in the plan. Three of them contradict the plan as written and are flagged.

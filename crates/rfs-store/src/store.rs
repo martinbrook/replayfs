@@ -88,10 +88,21 @@ impl Store {
     /// All records stored under `key0`, newest first. Unreadable records are
     /// skipped (a schema change bumps key0 anyway).
     pub fn records(&self, key0: &Digest) -> Vec<ActionRecord> {
-        Self::entries_newest_first(&self.key_dir(key0))
+        self.records_sized(key0).0
+    }
+
+    /// [`Store::records`] plus the total bytes of JSON read (replay profile).
+    pub fn records_sized(&self, key0: &Digest) -> (Vec<ActionRecord>, u64) {
+        let mut bytes = 0;
+        let recs = Self::entries_newest_first(&self.key_dir(key0))
             .into_iter()
-            .filter_map(|p| serde_json::from_slice(&fs::read(p).ok()?).ok())
-            .collect()
+            .filter_map(|p| {
+                let b = fs::read(p).ok()?;
+                bytes += b.len() as u64;
+                serde_json::from_slice(&b).ok()
+            })
+            .collect();
+        (recs, bytes)
     }
 
     /// Append one JSON line to `<root>/log/<name>.jsonl`. Lines are written
