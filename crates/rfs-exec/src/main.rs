@@ -140,6 +140,9 @@ fn which(prog: &OsStr, path: &OsStr, cwd: &Path) -> Option<PathBuf> {
 struct Prof {
     /// key0: hashing argv[0].
     key0_us: u64,
+    /// From the start of main() to key0 hashing: argument and environment
+    /// set-up, PATH lookup, opening the store.
+    pre_us: u64,
     key0_hc: Counters,
     /// Records under key0: count, JSON bytes read, read+parse time.
     records: u64,
@@ -171,6 +174,7 @@ impl Prof {
     fn to_json(&self) -> serde_json::Value {
         json!({
             "key0_us": self.key0_us,
+            "pre_us": self.pre_us,
             "key0_hc": hc_json(&self.key0_hc),
             "records": self.records,
             "record_bytes": self.record_bytes,
@@ -207,12 +211,13 @@ struct Ctx {
     key0: Digest,
     verbose: bool,
     started: Instant,
+    t_main_unix: f64,
     out_dir: PathBuf,
     prof: RefCell<Prof>,
 }
 
 impl Ctx {
-    fn new(args: Args) -> Result<Ctx> {
+    fn new(args: Args, t_main: Instant) -> Result<Ctx> {
         let cwd = std::env::current_dir()?;
         let allow: BTreeSet<String> = split("RFS_ENV_ALLOW", DEFAULT_ENV_ALLOW, ',').into_iter().collect();
         let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
@@ -258,7 +263,10 @@ impl Ctx {
         };
 
         let store = Store::open(&Store::default_root())?;
-        let mut prof = Prof::default();
+        let mut prof = Prof {
+            pre_us: us(t_main),
+            ..Prof::default()
+        };
         let (t, c0) = (Instant::now(), counters());
         let tool = store
             .hashes
@@ -291,6 +299,11 @@ impl Ctx {
             key0,
             verbose: env_flag("RFS_VERBOSE"),
             started: Instant::now(),
+            t_main_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0)
+                - t_main.elapsed().as_secs_f64(),
             out_dir,
             prof: RefCell::new(prof),
         })
@@ -305,6 +318,10 @@ impl Ctx {
             "outs": self.args.outs,
             "cwd": self.cwd,
             "ms": self.started.elapsed().as_millis() as u64,
+            // Wall-clock main() entry: with `ts` and Ninja's own edge times,
+            // the dispatch profile splits an edge into spawn + exec before
+            // main(), our timers, and logging + exit (ninja-log.py).
+            "t_main": self.t_main_unix,
             "prof": self.prof.borrow().to_json(),
         });
         if let (Some(m), serde_json::Value::Object(e)) = (v.as_object_mut(), extra) {
@@ -702,6 +719,7 @@ impl Ctx {
 }
 
 fn main() {
+    let t_main = Instant::now();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -713,7 +731,7 @@ fn main() {
         exec_plain(&args.argv);
     }
     let argv = args.argv.clone();
-    let ctx = match Ctx::new(args) {
+    let ctx = match Ctx::new(args, t_main) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("rfs-exec: {e:#}; running uncached");

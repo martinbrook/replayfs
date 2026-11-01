@@ -89,18 +89,38 @@ def main(argv):
             outs = e.get("outs") or []
             p = e.get("prof") or {}
             if outs:
-                inner[outs[0]] = (e["result"], e["ms"] / 1000 + p.get("key0_us", 0) / 1e6)
+                inner[outs[0]] = (e["result"], e["ms"] / 1000 + p.get("key0_us", 0) / 1e6,
+                                  e.get("t_main"), e["ts"], p.get("pre_us", 0) / 1e6)
         over = collections.defaultdict(list)
+        joined = []
         for s, e, o in edges:
             if o in inner:
-                res, t = inner[o]
+                res, t, tm, ts, pre = inner[o]
                 over[res].append((e - s) / 1000 - t)
+                if tm:
+                    joined.append((s / 1000, e / 1000, tm, ts, pre, res))
         w("\n## Outside rfs-exec's own timer (spawn, exec, start-up before key0, exit)\n")
         w("| result | edges | mean ms | median ms | p90 ms | total s |")
         w("|---|---:|---:|---:|---:|---:|")
         for res, xs in sorted(over.items()):
             w(f"| {res} | {len(xs):,} | {statistics.mean(xs) * 1000:,.1f} | {pct(xs, .5) * 1000:,.1f} | "
               f"{pct(xs, .9) * 1000:,.1f} | {sum(xs):,.0f} |")
+        if joined:
+            # Ninja's clock is relative to its start; ours is wall time. The
+            # build's wall-clock start is about min(t_main - start): the
+            # fastest edge's spawn-to-main() is near zero.
+            base = min(tm - s for s, _, tm, _, _, _ in joined)
+            split = collections.defaultdict(lambda: [[], [], []])
+            for s, e, tm, ts, pre, res in joined:
+                split[res][0].append(tm - s - base)  # spawn + exec + loader
+                split[res][1].append(pre)  # main() to key0
+                split[res][2].append(base + e - ts)  # log write + exit + reap
+            w("\nSplit (wall-clock aligned on the fastest edge, so each figure is within a few ms):\n")
+            w("| result | before main() mean/p90 ms | main() to key0 mean ms | log + exit + reap mean/p90 ms |")
+            w("|---|---:|---:|---:|")
+            for res, (a, b, c) in sorted(split.items()):
+                w(f"| {res} | {statistics.mean(a) * 1000:,.1f} / {pct(a, .9) * 1000:,.1f} | {statistics.mean(b) * 1000:,.1f} | "
+                  f"{statistics.mean(c) * 1000:,.1f} / {pct(c, .9) * 1000:,.1f} |")
         unmatched = len(edges) - sum(len(x) for x in over.values())
         w(f"\n{unmatched:,} edges not in the exec log (console or phony-like edges, or another output name).")
 
