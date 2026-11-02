@@ -436,6 +436,7 @@ impl Ctx {
         } as u32;
         let mut writes: Vec<&Write> = rec.writes.iter().collect();
         writes.sort_by(|a, b| a.path.cmp(&b.path));
+        let depfile = self.args.depfile.as_ref().map(|d| normalize(&self.cwd.join(d)));
         for w in writes {
             let p = &w.path;
             match &w.out {
@@ -449,7 +450,7 @@ impl Ctx {
                     let cloned = self
                         .store
                         .cas
-                        .materialize(blob, p, *exec, umask)
+                        .materialize(blob, p, *exec, umask, depfile.as_deref() == Some(p.as_path()))
                         .with_context(|| format!("replaying {}", p.display()))?;
                     files += 1;
                     copied += u64::from(!cloned);

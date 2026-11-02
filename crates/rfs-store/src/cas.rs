@@ -103,7 +103,9 @@ impl Cas {
     /// filesystem supports it). Mode is 0666/0777 minus the process umask,
     /// which is what the original tool would have produced. Returns whether
     /// the blob was reflinked (false: byte copy).
-    pub fn materialize(&self, d: &Digest, dest: &Path, exec: bool, umask: u32) -> io::Result<bool> {
+    /// `copy` forces a byte copy whatever the size (the action's depfile,
+    /// which Ninja reads right away on its single thread).
+    pub fn materialize(&self, d: &Digest, dest: &Path, exec: bool, umask: u32, copy: bool) -> io::Result<bool> {
         let dir = dest.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let tmp = tmp_name(dir);
@@ -115,7 +117,7 @@ impl Cas {
         // reading every depfile) waits on a disk read even when the blob is
         // cached; a copy leaves the bytes in the page cache, and skips the
         // XFS log work of a clone.
-        let small = src.metadata()?.len() < copy_below();
+        let small = copy || src.metadata()?.len() < copy_below();
         let cloned = !small && unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0;
         if small {
             // Not io::copy: between two files std uses copy_file_range,
@@ -160,7 +162,9 @@ mod tests {
         assert_eq!(d, Digest::of(b"blob"));
         assert_eq!(cas.put_bytes(b"blob").unwrap(), d);
         let out = t.path().join("out/x");
-        cas.materialize(&d, &out, true, 0o022).unwrap();
+        cas.materialize(&d, &out, true, 0o022, false).unwrap();
+        cas.materialize(&d, &t.path().join("out/y"), false, 0o022, true).unwrap();
+        assert_eq!(fs::read(t.path().join("out/y")).unwrap(), b"blob");
         assert_eq!(fs::read(&out).unwrap(), b"blob");
         assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o755);
     }
