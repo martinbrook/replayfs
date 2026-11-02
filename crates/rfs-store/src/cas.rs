@@ -117,7 +117,14 @@ impl Cas {
         // XFS log work of a clone.
         let small = src.metadata()?.len() < copy_below();
         let cloned = !small && unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0;
-        if !cloned {
+        if small {
+            // Not io::copy: between two files std uses copy_file_range,
+            // which XFS turns into a reflink (shared blocks, cold page
+            // cache) -- exactly what this branch avoids.
+            let mut buf = Vec::new();
+            (&src).read_to_end(&mut buf)?;
+            (&dst).write_all(&buf)?;
+        } else if !cloned {
             io::copy(&mut &src, &mut &dst)?;
         }
         drop(dst);
