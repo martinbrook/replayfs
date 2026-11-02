@@ -109,8 +109,14 @@ impl Cas {
         let tmp = tmp_name(dir);
         let src = fs::File::open(self.path(d))?;
         let dst = fs::File::create(&tmp)?;
-        // FICLONE; fall back to a byte copy.
-        let cloned = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0;
+        // FICLONE; fall back to a byte copy. Small files are always copied
+        // (M1+ dispatch profile): a clone shares disk blocks but not page
+        // cache, so whoever reads the output next (Ninja's single thread
+        // reading every depfile) waits on a disk read even when the blob is
+        // cached; a copy leaves the bytes in the page cache, and skips the
+        // XFS log work of a clone.
+        let small = src.metadata()?.len() < copy_below();
+        let cloned = !small && unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0;
         if !cloned {
             io::copy(&mut &src, &mut &dst)?;
         }
@@ -122,6 +128,15 @@ impl Cas {
         })?;
         Ok(cloned)
     }
+}
+
+/// Outputs smaller than this many bytes are byte-copied, not cloned.
+/// `RFS_COPY_BELOW` overrides it (0: always clone).
+fn copy_below() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RFS_COPY_BELOW").ok().and_then(|v| v.parse().ok()).unwrap_or(64 * 1024)
+    })
 }
 
 #[cfg(test)]
