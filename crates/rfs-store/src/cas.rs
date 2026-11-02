@@ -146,7 +146,10 @@ impl Cas {
 fn copy_below() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("RFS_COPY_BELOW").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+        std::env::var("RFS_COPY_BELOW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
     })
 }
 
@@ -165,7 +168,8 @@ mod tests {
         assert_eq!(cas.put_bytes(b"blob").unwrap(), d);
         let out = t.path().join("out/x");
         cas.materialize(&d, &out, true, 0o022, false).unwrap();
-        cas.materialize(&d, &t.path().join("out/y"), false, 0o022, true).unwrap();
+        cas.materialize(&d, &t.path().join("out/y"), false, 0o022, true)
+            .unwrap();
         assert_eq!(fs::read(t.path().join("out/y")).unwrap(), b"blob");
         assert_eq!(fs::read(&out).unwrap(), b"blob");
         assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o755);
