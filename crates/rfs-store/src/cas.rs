@@ -103,15 +103,30 @@ impl Cas {
     /// filesystem supports it). Mode is 0666/0777 minus the process umask,
     /// which is what the original tool would have produced. Returns whether
     /// the blob was reflinked (false: byte copy).
-    pub fn materialize(&self, d: &Digest, dest: &Path, exec: bool, umask: u32) -> io::Result<bool> {
+    /// `copy` forces a byte copy whatever the size (the action's depfile,
+    /// which Ninja reads right away on its single thread).
+    pub fn materialize(&self, d: &Digest, dest: &Path, exec: bool, umask: u32, copy: bool) -> io::Result<bool> {
         let dir = dest.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let tmp = tmp_name(dir);
         let src = fs::File::open(self.path(d))?;
         let dst = fs::File::create(&tmp)?;
-        // FICLONE; fall back to a byte copy.
-        let cloned = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0;
-        if !cloned {
+        // FICLONE; fall back to a byte copy. The depfile (and files under
+        // RFS_COPY_BELOW) are always copied (M1+ dispatch profile): a clone shares disk blocks but not page
+        // cache, so whoever reads the output next (Ninja's single thread
+        // reading every depfile) waits on a disk read even when the blob is
+        // cached; a copy leaves the bytes in the page cache, and skips the
+        // XFS log work of a clone.
+        let small = copy || src.metadata()?.len() < copy_below();
+        let cloned = !small && unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0;
+        if small {
+            // Not io::copy: between two files std uses copy_file_range,
+            // which XFS turns into a reflink (shared blocks, cold page
+            // cache) -- exactly what this branch avoids.
+            let mut buf = Vec::new();
+            (&src).read_to_end(&mut buf)?;
+            (&dst).write_all(&buf)?;
+        } else if !cloned {
             io::copy(&mut &src, &mut &dst)?;
         }
         drop(dst);
@@ -122,6 +137,20 @@ impl Cas {
         })?;
         Ok(cloned)
     }
+}
+
+/// Outputs smaller than this many bytes are byte-copied, not cloned.
+/// Default 0 (only the depfile is copied): run J copied every output under
+/// 64 KiB, and reading their cold blobs cost more than it saved.
+/// `RFS_COPY_BELOW` overrides it.
+fn copy_below() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RFS_COPY_BELOW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 #[cfg(test)]
@@ -138,7 +167,10 @@ mod tests {
         assert_eq!(d, Digest::of(b"blob"));
         assert_eq!(cas.put_bytes(b"blob").unwrap(), d);
         let out = t.path().join("out/x");
-        cas.materialize(&d, &out, true, 0o022).unwrap();
+        cas.materialize(&d, &out, true, 0o022, false).unwrap();
+        cas.materialize(&d, &t.path().join("out/y"), false, 0o022, true)
+            .unwrap();
+        assert_eq!(fs::read(t.path().join("out/y")).unwrap(), b"blob");
         assert_eq!(fs::read(&out).unwrap(), b"blob");
         assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o755);
     }

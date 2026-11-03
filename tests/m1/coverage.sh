@@ -25,6 +25,10 @@
 #            replay-only run against a finished run's store and steps/. Its
 #            files go to WORK/replay-RUN/ (RUN defaults to the date) so the
 #            first run's are kept. Needs the first run's keep.tar.
+#   NOOP=1   with RECORD=0: replay with rfs-noop instead of rfs-exec (M1+
+#            dispatch profile: Ninja and process spawn only; outputs are
+#            empty files, so no output check, and out/ is cleaned after)
+#   DRY=1    with RECORD=0: also time `ninja -n` (graph load + scheduling)
 #   RFS_SEED_HASHCACHE=0  rfs-exec doesn't seed the hash cache with
 #            replayed outputs (on by default, decisions D7)
 #   SKIP_SOONG=1  reuse the Ninja files from a previous run
@@ -64,6 +68,11 @@ LUNCH=${LUNCH:-sdk_car_x86_64-trunk_staging-userdebug}
 [ -f "$TOP/build/envsetup.sh" ] || die "$TOP is not an AOSP checkout"
 [ -x "$NINJA" ] || "$ROOT/scripts/build-ninja.sh" >/dev/null || die "building patched ninja"
 (cd "$ROOT" && cargo build --release -q -p rfs-exec) || die "building rfs-exec"
+WRAPPER=$RFS_EXEC
+if [ "${NOOP:-0}" = 1 ]; then
+  [ "${RECORD:-1}" = 0 ] || die "NOOP=1 needs RECORD=0"
+  WRAPPER=$ROOT/target/release/rfs-noop
+fi
 
 # `ninja -t clean T` removes T's closure by walking inputs, so it removes
 # each edge's outputs only when they are inputs of something: implicit
@@ -101,6 +110,13 @@ else
 fi
 export RFS_STORE=$WORK/store RFS_ROOT=$TOP
 LOG=$RFS_STORE/log/exec.jsonl
+# RFS_LOG_DIR=/dev/shm/x: rfs-exec logs there during this run (dispatch
+# profile: is the append to the big shared log slow?); appended to the
+# store's log at the end, which the next run's clean list reads.
+if [ -n "${RFS_LOG_DIR:-}" ]; then
+  mkdir -p "$RFS_LOG_DIR"; LOG=$RFS_LOG_DIR/exec.jsonl
+  trap 'for f in "$RFS_LOG_DIR"/*.jsonl; do [ -s "$f" ] && cat "$f" >> "$RFS_STORE/log/${f##*/}" && rm -f "$f"; done' EXIT
+fi
 
 echo "== 0. soong_ui: generate Ninja files ($LUNCH)"
 if [ "${SKIP_SOONG:-0}" != 1 ]; then
@@ -124,7 +140,9 @@ ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR="$OUT_DIR" ${JDK:+JAVA_HOM
       ${RFS_ENV_ALLOW:+RFS_ENV_ALLOW="$RFS_ENV_ALLOW"}
       ${RFS_HOST_PREFIXES:+RFS_HOST_PREFIXES="$RFS_HOST_PREFIXES"}
       ${RFS_TRACER:+RFS_TRACER="$RFS_TRACER"} ${RFS_TRACED:+RFS_TRACED="$RFS_TRACED"}
-      ${RFS_SEED_HASHCACHE:+RFS_SEED_HASHCACHE="$RFS_SEED_HASHCACHE"})
+      ${RFS_SEED_HASHCACHE:+RFS_SEED_HASHCACHE="$RFS_SEED_HASHCACHE"} \
+      ${RFS_LOG_DIR:+RFS_LOG_DIR="$RFS_LOG_DIR"} \
+      ${RFS_COPY_BELOW:+RFS_COPY_BELOW="$RFS_COPY_BELOW"})
 nj() { (cd "$TOP" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
 # See aosp-exit-test.sh: outputs of no-input edges survive cleans (A7).
 # keep.tar lives outside steps/ and is restored at start, so a run killed
@@ -174,7 +192,7 @@ guarded() {
   done
   wait "$pid"
 }
-wrapped() { guarded "$S/$1.ninja.out" bash -c 'cd "$0" && exec env -i "${@}"' "$TOP" "${ENVV[@]}" NINJA_ACTION_WRAPPER="$RFS_EXEC" "$NINJA" -j"$JOBS" -f "$NINJA_FILE" "${TGT[@]}"; }
+wrapped() { guarded "$S/$1.ninja.out" bash -c 'cd "$0" && exec env -i "${@}"' "$TOP" "${ENVV[@]}" NINJA_ACTION_WRAPPER="$WRAPPER" "$NINJA" -j"$JOBS" -f "$NINJA_FILE" "${TGT[@]}"; }
 plain() { guarded "$S/$1.ninja.out" bash -c 'cd "$0" && exec env -i "${@}"' "$TOP" "${ENVV[@]}" "$NINJA" -j"$JOBS" -f "$NINJA_FILE" "${TGT[@]}"; }
 mark() { [ -f "$LOG" ] && wc -l < "$LOG" || echo 0; }
 cut_log() { $PYLOG slice "$LOG" "$2" "$(mark)" > "${3:-$S}/$1.jsonl"; }
@@ -182,15 +200,32 @@ cut_log() { $PYLOG slice "$LOG" "$2" "$(mark)" > "${3:-$S}/$1.jsonl"; }
 # sectors read, writes, sectors written (all vd*/sd*/nvme disks),
 # io some/full avg10, page cache KB.
 sample_io() {
-  echo "# ts reads rsect writes wsect io_some io_full cached_kb" > "$1"
+  echo "# ts reads rsect writes wsect io_some io_full cached_kb ninja_ticks" > "$1"
   while :; do
-    awk -v ts="$(date +%s)" '
+    # utime+stime of the running ninja (0 if none): is its one thread saturated?
+    np=$(pgrep -n -x ninja); nt=0
+    [ -n "$np" ] && nt=$(awk '{print $14 + $15}' "/proc/$np/stat" 2>/dev/null || echo 0)
+    awk -v ts="$(date +%s)" -v nt="${nt:-0}" '
       FILENAME == "/proc/diskstats" && $3 ~ /^(vd[a-z]+|sd[a-z]+|nvme[0-9]+n[0-9]+)$/ { r += $4; rs += $6; w += $8; ws += $10 }
       FILENAME == "/proc/pressure/io" { split($2, a, "="); if ($1 == "some") s = a[2]; else f = a[2] }
       FILENAME == "/proc/meminfo" && $1 == "Cached:" { c = $2 }
-      END { printf "%s\t%d\t%d\t%d\t%d\t%s\t%s\t%d\n", ts, r, rs, w, ws, s, f, c }' \
+      END { printf "%s\t%d\t%d\t%d\t%d\t%s\t%s\t%d\t%d\n", ts, r, rs, w, ws, s, f, c, nt }' \
       /proc/diskstats /proc/pressure/io /proc/meminfo >> "$1"
     sleep 10
+  done
+}
+# Every second: what the running rfs-exec processes wait on (state and
+# kernel wchan), e.g. "D balance_dirty_pages" (dirty throttling),
+# "D rwsem_down_write_slowpath" (inode lock), "Z -" (exited, not yet reaped
+# by Ninja). Lines: ts, count, state, wchan.
+sample_procs() {
+  while :; do
+    ts=$(date +%s)
+    for p in $(pgrep -x rfs-exec); do
+      st=$(awk '{print $3}' "/proc/$p/stat" 2>/dev/null) || continue
+      wc=$(cat "/proc/$p/wchan" 2>/dev/null); echo "$st ${wc:--}"
+    done | sort | uniq -c | awk -v ts="$ts" '{print ts "\t" $1 "\t" $2 "\t" $3}' >> "$1"
+    sleep 1
   done
 }
 declare -A TIME
@@ -228,11 +263,37 @@ fi
 
 if [ "${REPLAY:-1}" = 1 ]; then
   echo "== 2. clean rebuild with rfs-exec (replay)"
-  clean; m=$(mark); t0=$(now)
+  clean
+  if [ "${DRY:-0}" = 1 ]; then
+    t0=$(now); nj -n -j"$JOBS" "${TGT[@]}" > /dev/null
+    echo "ninja -n: $(secs "$t0" "$(now)") s" | tee "$R/dry.txt"
+  fi
+  m=$(mark); t0=$(now)
   sample_io "$R/io.tsv" & SAMPLER=$!
+  sample_procs "$R/procs.tsv" & PSAMPLER=$!
   S=$R wrapped replay || fail "replay build failed (see $R/replay.ninja.out)"
-  kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null
+  kill "$SAMPLER" "$PSAMPLER" 2>/dev/null; wait "$SAMPLER" "$PSAMPLER" 2>/dev/null
+  python3 -I -c '
+import collections, sys
+c = collections.Counter(); n = 0; ts = set()
+for l in open(sys.argv[1]):
+    t, k, st, wc = l.rstrip("\n").split("\t"); c[st + " " + wc] += int(k); ts.add(t)
+tot = sum(c.values()) or 1
+print(f"# rfs-exec wait states, {len(ts)} 1 s samples, {tot / max(len(ts), 1):.1f} processes per sample\n")
+print("| state wchan | share |\n|---|---:|")
+for k, v in c.most_common(15): print(f"| {k} | {100 * v / tot:.1f}% |")' "$R/procs.tsv" > "$R/procs.md" 2>/dev/null && sed -n 1,12p "$R/procs.md"
   TIME[replay]=$(secs "$t0" "$(now)"); cut_log replay "$m" "$R"
+  NLOG=$(ls "$TOP/$OUT_DIR/.ninja_log" "$TOP/$OUT_DIR"/*/.ninja_log 2>/dev/null | head -1)
+  if [ -n "$NLOG" ]; then
+    cp "$NLOG" "$R/ninja_log"
+    python3 -I "$ROOT/tests/m1/ninja-log.py" "$R/ninja_log" --jobs "$JOBS" --exec "$R/replay.jsonl" --io "$R/io.tsv" > "$R/ninja.md"
+    echo "   ninja view: $R/ninja.md"; sed -n 3,5p "$R/ninja.md"
+  fi
+  if [ "${NOOP:-0}" = 1 ]; then
+    echo "   NOOP: wall ${TIME[replay]}s; cleaning the empty outputs"
+    clean
+    echo "results: $R"; exit 0
+  fi
   $PYLOG summary "$R/replay.jsonl"
   python3 -I "$ROOT/tests/m1/replay-profile.py" "$R/replay.jsonl" --jobs "$JOBS" --wall "${TIME[replay]}" --io "$R/io.tsv" > "$R/profile.md"
   echo "   profile: $R/profile.md"; sed -n 3,4p "$R/profile.md"

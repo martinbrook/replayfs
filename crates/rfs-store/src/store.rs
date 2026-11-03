@@ -124,10 +124,16 @@ impl Store {
         (recs, bytes)
     }
 
-    /// Append one JSON line to `<root>/log/<name>.jsonl`. Lines are written
-    /// with a single O_APPEND write so concurrent actions don't interleave.
+    /// Append one JSON line to `<root>/log/<name>.jsonl`, or to
+    /// `$RFS_LOG_DIR/<name>.jsonl` when that is set (M1+ dispatch profile:
+    /// tells the cost of appending to a large shared file on the store's
+    /// disk from the rest of process exit). Lines are written with a single
+    /// O_APPEND write so concurrent actions don't interleave.
     pub fn log(&self, name: &str, value: &serde_json::Value) -> Result<()> {
-        let dir = self.root.join("log");
+        let dir = match std::env::var_os("RFS_LOG_DIR") {
+            Some(d) if !d.is_empty() => PathBuf::from(d),
+            _ => self.root.join("log"),
+        };
         fs::create_dir_all(&dir)?;
         let mut line = serde_json::to_vec(value)?;
         line.push(b'\n');
