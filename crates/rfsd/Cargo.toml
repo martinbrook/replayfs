@@ -1,0 +1,20 @@
+[package]
+name = "rfsd"
+description = "replayfs FUSE daemon: virtual AOSP checkout (M3)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.85"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+libc.workspace = true
+rfs-store.workspace = true
+fuser = "0.18"
+memmap2 = "0.9"
+roxmltree = "0.20"
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

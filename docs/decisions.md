@@ -67,6 +67,18 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d8"></a>
+
+## D8. M3: `out/` stays a real directory until M4 (contradicts plan 3.2)
+
+**Milestone:** M3. **Decided:** 2026-11-03 by martin.
+
+Plan 3.2 puts `out/` in rfsd's upper layer. In M3 `out/` is a real XFS directory bind-mounted at `/rfs/src/out` inside `rfsd shell`'s namespace; it moves into rfsd with M4's replayed-output layer, so that layer is built once.
+
+**Why:** reflink replay and Ninja's millions of `out/` stats stay native, which keeps the M3 build and replay targets realistic.
+
+**Replay-divergence risk:** none from the choice itself: outputs live on the same filesystem as in M1/M2. Writes that land in the source tree instead of `out/` go to the upper layer and are logged in `changes.jsonl`.
+
 <a id="d7"></a>
 
 ## D7. Hash-cache seeding on by default
@@ -164,5 +176,6 @@ Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git
 ## Still open (plan section 7)
 
 - Buildbarn from day one vs. local store until M6. M0 uses the local store.
+- M3 (proposed 2026-11-03, pending martin): three smaller deviations (index format, fetch source, `.git`); `out/` is decided (D8). See [m3-design.md section 2](m3-design.md#2-contradictions-with-the-plan-c2-c4-pending-martin).
 
 Plan section 0/4 says ~200k actions; AOSP 15 `sdk_car_x86_64` droid is 131k (see [m1.md](m1.md)).

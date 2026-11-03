@@ -1,0 +1,90 @@
+# M3: FUSE virtual checkout, design and validation
+
+Status (2026-11-03): V1 implemented and passing in the cloud container
+(kernel 6.18). The design is up for martin's review
+([design doc](https://claude.ai/artifact/PhLiPCjjLeTsetbS6WAPWy)); V2 to V4 need
+the build VM. Milestone tag: **M3**.
+
+Exit criteria (plan section 4): `repo init` + checkout in < 2 min; a full
+normal build on replayfs within 10% of native (native plain build 16,763 s, M2
+V4, so <= 18,440 s); full-droid replay on the VM's disks no slower than run 6
+(7,080 s), with input checks for unchanged sources answered from Git OIDs.
+
+## 1. As built (`crates/rfsd`)
+
+| Piece | File | What it does |
+|---|---|---|
+| Base index | `index.rs` | One mmap'd file per checkout: 64-byte nodes in breadth-first order (children contiguous, sorted, so lookup is a binary search), a project table, a string table. Inode = node + 1. |
+| Import | `import.rs` | `rfsd import --top <client> --manifest <resolved.xml> --index <f>`: `git ls-tree -r -l -z` per project in parallel, symlink targets via `cat-file`, `copyfile`/`linkfile` as repo applies them, `<project>/.git` -> its git dir, `.repo` -> the client's, empty `out/` as mount point. Honours `.repo/project.list`. |
+| Fetch + bridge | `blobs.rs` | Long-lived `git cat-file --batch` per project; blobs stream into the existing CAS (`<store>/cas`). `<store>/gitbridge` (the M1+ shared hash table) maps Git OID -> BLAKE3. |
+| Filesystem | `fs.rs` | `fuser` 0.18, multi-threaded with `clone_fd`. Base entries/attrs cached by the kernel for a day, negative entries too; upper attrs not cached. Passthrough on the CAS blob (base) or the upper file. Upper layer with copy-up (reflink from the CAS), whiteouts and opaque dirs (journal `<state>/whiteouts`), change log `<state>/changes.jsonl` (op, path, pid, comm), `--strict-ro` (EROFS). |
+| Fixed path | `shell.rs` | `sudo rfsd shell --mnt M --out O -- cmd`: new mount namespace, checkout bind-mounted at `/rfs/src`, real `out/` at `/rfs/src/out` (C1), drops to `SUDO_UID`, execs. |
+| OID checks | `rfs-store/src/hashcache.rs` | On a hash-cache miss on a FUSE file, `getxattr(user.rfs.blake3)`; rfsd answers from the bridge (hashing the blob from Git once if needed, without storing it). Counted as `oid` in the `prof` hash-cache counters. |
+
+```sh
+rfsd import --top ~/aosp --manifest m.xml --index /srv/rfs2/m3/index
+sudo rfsd mount --index /srv/rfs2/m3/index --store /srv/rfs2/work/m3 \
+     --upper /srv/rfs2/m3/upper --mnt /rfs/mnt/aosp &
+sudo rfsd shell --mnt /rfs/mnt/aosp --out /srv/rfs2/m3/out -- bash
+```
+
+Found while building (kernel 6.18):
+
+- `FOPEN_KEEP_CACHE` together with `FOPEN_PASSTHROUGH` fails the open with EIO.
+- The kernel allows one passthrough backing file per inode at a time; a second
+  open with a different backing fails with EIO. rfsd shares one backing per
+  inode (upper files are backed read-write; the kernel applies each caller's
+  mode). Consequence: opening a source file for write while another process
+  has it open for read fails with EIO (copy-up switches the backing). Builds
+  don't do this to sources (0 of 223,507 run-5 actions write to the tree).
+
+Changes from the design doc: `rfsd shell` is a sudo command, not a request
+to the daemon over a socket; upper files have no `user.rfs.blake3` yet (their
+content is read and hashed, as on a real FS).
+
+## 2. Contradictions with the plan (C2-C4 pending martin)
+
+- **C1 (decided, D8, 2026-11-03).** Plan 3.2 puts `out/` in the upper layer.
+  M3 bind-mounts a real XFS directory at `/rfs/src/out`; `out/` moves into
+  rfsd with M4's lazy outputs.
+- **C2.** Plan 3.2 suggests rkyv or LMDB for the index; it is a flat mmap
+  format of our own (write-once data, no dependency).
+- **C3.** Plan 3.2 fetches from a blobless promisor clone. M3 fetches from the
+  VM's repo client, which has every HEAD blob. `ls-tree -l` needs blob sizes,
+  which a blobless clone only gets by fetching each blob: open for M5.
+- **C4.** Plan 3.3 bind-presents a partial clone at `.git`. M3 uses a symlink
+  to the existing git dir, no index or fsmonitor (M5).
+
+Records made before M3 hold `/home/vgrade/aosp` paths and don't replay at
+`/rfs/src`: V4 records afresh.
+
+## 3. What could make a replayed output differ
+
+| # | Risk | Guard |
+|---|---|---|
+| E1 | Wrong OID -> BLAKE3 bridge entry: stale hit on changed source | Written only by rfsd, from the bytes Git returns for that OID; full 20-byte OID in the key; xattr trusted only on FUSE (`statfs` magic). V1 step 2: the xattr names the blob rfsd later serves. |
+| E2 | Stale hash for an edited source | Edited (upper) files return no xattr and are hashed from content; V1 step 3. |
+| E3 | Kernel caches hide an upper-layer change | All changes go through the mount (the kernel invalidates its own dentries and readdir cache); upper attrs TTL 0; passthrough writes invalidate size/mtime. Changing the upper dir behind rfsd's back is not supported. |
+| E4 | Synthetic base mtimes (import time) | The base never changes while mounted. M5's base swap must give changed files a new mtime above all prior outputs. |
+| E5 | Soong's finder misses a new file (directory mtime) | Any change in a directory moves its mtime; V1 step 3. |
+| E6 | Paths inside the namespace differ (eBPF path walk, mountinfo) | V1 step 5 with `RFS_TRACER=dual`: 16/16 actions agree. `/proc/self/mountinfo` and `/etc/mtab` show two extra mounts; actions reading them record it. |
+| E7 | `st_dev`/`st_ino` differ from a real FS | Stable per index; V2/V3 compare outputs with a native build. |
+| E8 | Imported tree differs from `repo sync` | V1 step 1 (vs `git archive`); V2 diffs the AOSP tree against the real checkout. |
+| E9 | Directory `nlink` | Reported as 1 so `find` doesn't use the leaf optimisation. |
+
+## 4. Validation
+
+- **V1 (cloud, done):** `sudo tests/m3/v1-test.sh` (also with
+  `RFS_TRACER=dual` and `RFSD_ARGS=--no-passthrough`). Tree identical to `git
+  archive`; xattr hash without storing the blob; upper-layer operations and
+  remount; `--strict-ro`; the M0 exit test at `/rfs/src` (9 actions, all
+  steps pass, outputs bit-identical); a clean rebuild with an empty hash cache
+  replays 9/9 with 10 source checks answered from OIDs and none read.
+- **V2 (VM, about 1 h):** import AOSP 16 (target < 2 min), diff against the
+  real checkout, libbase closure plain + record + replay on FUSE vs native.
+- **V3 (VM, about 5 h):** full-droid plain build on FUSE (<= 18,440 s);
+  `changes.jsonl` is the read-only source check (Soong, Kati and nsjail
+  included).
+- **V4 (VM, about 6 h):** full-droid eBPF record on FUSE, cold and warm replay
+  (<= 7,080 s; also reported against run D 3,175 s and run K 1,432 s), share of
+  checks answered by `oid`, output hashes against run B.

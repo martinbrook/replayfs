@@ -166,7 +166,7 @@ fn us(t: Instant) -> u64 {
 }
 
 fn hc_json(c: &Counters) -> serde_json::Value {
-    json!({"hit": c.hits, "miss": c.misses, "bytes": c.hashed_bytes,
+    json!({"hit": c.hits, "miss": c.misses, "oid": c.oid, "bytes": c.hashed_bytes,
            "hash_us": c.hash_ns / 1000, "lookup_us": c.lookup_ns / 1000})
 }
 
@@ -393,6 +393,7 @@ impl Ctx {
             h.hashed_bytes += dc.hashed_bytes;
             h.hash_ns += dc.hash_ns;
             h.lookup_ns += dc.lookup_ns;
+            h.oid += dc.oid;
         }
         ok
     }

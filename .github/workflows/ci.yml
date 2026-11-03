@@ -24,3 +24,6 @@ jobs:
           sudo ./target/release/rfs-traced --socket /tmp/rfs-traced.sock &
           for i in $(seq 50); do [ -S /tmp/rfs-traced.sock ] && break; sleep 0.2; done
           RFS_TRACER=ebpf RFS_TRACED=/tmp/rfs-traced.sock cargo test --release -p rfs-trace
+      # M3: rfsd virtual checkout (FUSE). The runner's kernel may predate
+      # passthrough (6.9); rfsd then serves reads through the daemon.
+      - run: sudo -E env "PATH=$PATH" tests/m3/v1-test.sh
