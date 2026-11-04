@@ -84,8 +84,14 @@ Records made before M3 hold `/home/vgrade/aosp` paths and don't replay at
   remount; `--strict-ro`; the M0 exit test at `/rfs/src` (9 actions, all
   steps pass, outputs bit-identical); a clean rebuild with an empty hash cache
   replays 9/9 with 10 source checks answered from OIDs and none read.
-- **V2 (VM, about 1 h):** import AOSP 16 (target < 2 min), diff against the
-  real checkout, libbase closure plain + record + replay on FUSE vs native.
+- **V2 (VM, done 2026-11-04 except cold import time):** import 1,011
+  projects, 1,848,969 entries (277 s first, page cache cold; 18 s warm);
+  tree, sizes and modes identical to the real checkout (modes up to umask),
+  617 CRLF files + 3,000 random files byte-identical. libbase closure
+  (`tests/m1/coverage.sh`, ptrace): 5,523/5,523 cacheable and replayed, 5,593
+  outputs bit-identical to record and plain, 0 source writes. Times (run 2,
+  warm): record 310 s, plain 270 s, replay 80 s vs 70 s native (72 s of it
+  Ninja startup). Run 1 replay was 261 s before 9d5ff4c (upper dir attr TTL).
 - **V3 (VM, about 5 h):** full-droid plain build on FUSE (<= 18,440 s);
   `changes.jsonl` is the read-only source check (Soong, Kati and nsjail
   included).
