@@ -68,7 +68,7 @@ Records made before M3 hold `/home/vgrade/aosp` paths and don't replay at
 |---|---|---|
 | E1 | Wrong OID -> BLAKE3 bridge entry: stale hit on changed source | Written only by rfsd, from the bytes Git returns for that OID; full 20-byte OID in the key; xattr trusted only on FUSE (`statfs` magic). V1 step 2: the xattr names the blob rfsd later serves. |
 | E2 | Stale hash for an edited source | Edited (upper) files return no xattr and are hashed from content; V1 step 3. |
-| E3 | Kernel caches hide an upper-layer change | All changes go through the mount (the kernel invalidates its own dentries and readdir cache); upper attrs TTL 0; passthrough writes invalidate size/mtime. Changing the upper dir behind rfsd's back is not supported. |
+| E3 | Kernel caches hide an upper-layer change | All changes go through the mount (the kernel invalidates its own dentries, readdir cache and a changed directory's attrs); upper file attrs TTL 0, upper directory attrs cached like the base (a TTL of 0 on the checkout's top made every path walk a GETATTR: 60 us vs 3 us per stat, ~1 ms per check in V2's first libbase replay); passthrough writes invalidate size/mtime. Changing the upper dir behind rfsd's back is not supported. |
 | E4 | Synthetic base mtimes (import time) | The base never changes while mounted. M5's base swap must give changed files a new mtime above all prior outputs. |
 | E5 | Soong's finder misses a new file (directory mtime) | Any change in a directory moves its mtime; V1 step 3. |
 | E6 | Paths inside the namespace differ (eBPF path walk, mountinfo) | V1 step 5 with `RFS_TRACER=dual`: 16/16 actions agree. `/proc/self/mountinfo` and `/etc/mtab` show two extra mounts; actions reading them record it. |

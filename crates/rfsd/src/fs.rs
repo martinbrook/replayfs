@@ -396,6 +396,14 @@ impl RfsFs {
     fn attr(&self, ino: u64, src: &Src) -> (FileAttr, Duration) {
         match src {
             Src::Base(i) => (self.base_attr(ino, *i), BASE_TTL),
+            // Upper directories (the checkout's top is one) are cached like
+            // the base: with default_permissions the kernel re-fetches an
+            // expired directory's attrs on every path walk through it, which
+            // made every check under /rfs/src a GETATTR round trip (V2). A
+            // directory's attrs change only by operations through this
+            // mount, after which the kernel drops them itself (E3). Upper
+            // files stay uncached: passthrough writes change them.
+            Src::Upper(m) if m.is_dir() => (Self::upper_attr(ino, m), BASE_TTL),
             Src::Upper(m) => (Self::upper_attr(ino, m), ZERO),
         }
     }
