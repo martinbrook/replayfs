@@ -168,6 +168,9 @@ fn comm(pid: u32) -> String {
 impl RfsFs {
     pub fn new(idx: Index, blobs: Blobs, cfg: Config) -> io::Result<RfsFs> {
         fs::create_dir_all(&cfg.upper)?;
+        // The upper root is the checkout's top directory: it belongs to the
+        // checkout's user, as the top of a `repo sync` client does.
+        std::os::unix::fs::lchown(&cfg.upper, Some(cfg.uid), Some(cfg.gid))?;
         let mut d = Dyn {
             by_ino: HashMap::new(),
             by_name: HashMap::new(),

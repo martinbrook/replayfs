@@ -100,6 +100,7 @@ H=$(xhex "$MNT/extra/lib/dir/c.txt")
 [ ! -e "$WORK/store/cas/${H:0:2}/${H:2}" ] || fail "xattr stored the blob"
 [ "$(cat "$MNT/extra/lib/dir/c.txt")" = sea ] || fail "content"
 cmp -s "$WORK/store/cas/${H:0:2}/${H:2}" "$REF/extra/lib/dir/c.txt" || fail "xattr hash does not name the served blob"
+[ "$(stat -c %u:%g "$MNT")" = 4242:4243 ] || fail "checkout top not owned by --uid/--gid"
 for f in "$WORK/store" "$WORK/store/gitbridge" "$WORK/store/cas" "$WORK/store/cas/${H:0:2}" "$WORK/store/cas/${H:0:2}/${H:2}"; do
   [ "$(stat -c %u:%g "$f")" = 4242:4243 ] || fail "store file not owned by --uid/--gid: $f"
 done
