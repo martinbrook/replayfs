@@ -1,0 +1,47 @@
+<section id="roadmap" data-transition="fade" style="background:#F7F5F0;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:48px">
+<h2 style="font-size:72px;font-weight:700;line-height:1.1">The M0–M7 plan</h2>
+<div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:24px">
+<div style="display:flex;flex-direction:column;gap:12px;background:#FFFFFF;padding:32px;border:2px solid #2F6FB0;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#2F6FB0">M0 · DONE 25 Oct</p>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Memoizing Ninja on real FS</h3>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">ptrace tracer, local store. 578 actions replayed bit-identical; record overhead 2–14%.</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:12px;background:#FFFFFF;padding:32px;border:2px solid #2F6FB0;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#2F6FB0">M1 · DONE 28 Oct</p>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Full AOSP on real FS</h3>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">Full droid, 223k actions: 100.00% cacheable (target ≥95%), 99.87% hits, all 358,691 outputs bit-identical.</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:12px;background:#FFFFFF;padding:32px;border:2px solid #2F6FB0;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#2F6FB0">M2 · DONE 31 Oct</p>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">eBPF tracer</h3>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">0 replayed output diffs on full droid. Record +21% vs plain (target &lt;10%; accepted, revisit in M7).</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:12px;background:#F0A35E;padding:32px;border:2px solid #C4651C;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#14213D">M3 · IN PROGRESS</p>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">FUSE virtual checkout</h3>
+<p style="font-size:24px;line-height:1.35;color:#14213D">libbase build and replay pass on FUSE. Full-droid build on FUSE running tonight.</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M4 · PLANNED</p>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Lazy outputs</h3>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">Target: full-droid replay on tmpfs under 15 min.</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M5 · PLANNED</p>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Git integration</h3>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">Checkout follows Git and repo state.</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M6 · PLANNED</p>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Shared cache</h3>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">REAPI / Buildbarn instead of the local store.</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M7 · PLANNED</p>
+<h3 style="font-size:32px;font-weight:600;line-height:1.2">Hardening</h3>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">Includes the eBPF record overhead revisit (D5).</p>
+</div>
+</div>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6577">Solid = done · orange = in progress · dashed = planned. Numbers measured on the build VM; targets from replayfs-plan.md.</p>
+<aside>M0 and M1 used the ptrace tracer on the real filesystem. M2 swapped in eBPF with the same correctness bar. Between M2 and M3 we spent a few days on replay speed (next slide).</aside>
+</section>
