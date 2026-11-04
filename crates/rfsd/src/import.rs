@@ -258,17 +258,35 @@ pub fn import(o: &Options) -> Result<Summary> {
         b.add_project(g.clone());
     }
     let next = AtomicUsize::new(0);
+    let times: Mutex<Vec<(f64, usize, String)>> = Mutex::new(Vec::new());
+    let t_list = Instant::now();
     let results: Mutex<Vec<Option<Result<Listed>>>> = Mutex::new((0..todo.len()).map(|_| None).collect());
     std::thread::scope(|s| {
         for _ in 0..o.jobs.max(1) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some((p, path, gitdir)) = todo.get(i) else { break };
+                let t = Instant::now();
                 let r = list_project(gitdir, &p.revision, i as u32, path);
+                let n = r.as_ref().map(|l| l.entries.len()).unwrap_or(0);
+                times.lock().unwrap().push((t.elapsed().as_secs_f64(), n, path.clone()));
                 results.lock().unwrap()[i] = Some(r);
             });
         }
     });
+    // Where the import time goes (M3 V2: 277 s for AOSP 16 at -j 8).
+    let mut times = times.into_inner().unwrap();
+    times.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let busy: f64 = times.iter().map(|t| t.0).sum();
+    eprintln!(
+        "rfsd import: listing {:.1} s wall, {:.1} s summed over projects; slowest:",
+        t_list.elapsed().as_secs_f64(),
+        busy
+    );
+    for (secs, n, path) in times.iter().take(10) {
+        eprintln!("  {secs:7.1} s {n:8} entries  {path}");
+    }
+    let t_build = Instant::now();
     for (i, r) in results.into_inner().unwrap().into_iter().enumerate() {
         let (p, path, gitdir) = &todo[i];
         let listed = r.unwrap().with_context(|| format!("project {}", p.name))?;
@@ -304,8 +322,11 @@ pub fn import(o: &Options) -> Result<Summary> {
     if b.get(b"out").is_none() {
         b.insert(b"out", Entry::dir())?;
     }
+    eprintln!("rfsd import: tree build {:.1} s", t_build.elapsed().as_secs_f64());
+    let t_write = Instant::now();
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
     b.write(o.index, now)?;
+    eprintln!("rfsd import: index write {:.1} s", t_write.elapsed().as_secs_f64());
     Ok(Summary {
         projects: todo.len(),
         skipped,
