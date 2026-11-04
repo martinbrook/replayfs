@@ -344,8 +344,10 @@ impl RfsFs {
         let (kind, perm) = match n.kind() {
             Kind::Dir => (FileType::Directory, 0o755),
             Kind::Symlink => (FileType::Symlink, 0o777),
-            Kind::File if n.exec() => (FileType::RegularFile, 0o755),
-            Kind::File => (FileType::RegularFile, 0o644),
+            Kind::File => {
+                let p = if n.exec() { 0o755 } else { 0o644 };
+                (FileType::RegularFile, if n.readonly() { p & 0o555 } else { p })
+            }
         };
         FileAttr {
             ino: INodeNo(ino),
@@ -481,7 +483,7 @@ impl RfsFs {
                 lchown(&dest, self.cfg.uid, self.cfg.gid).map_err(err)?;
             }
             Kind::File => {
-                let d = self.blobs.ensure(n.proj(), &n.oid()).map_err(err)?;
+                let d = self.content(*i).map_err(err)?;
                 self.blobs
                     .cas()
                     .materialize(&d, &dest, n.exec(), 0o022, false)
@@ -490,6 +492,26 @@ impl RfsFs {
             }
         }
         Ok(())
+    }
+
+    /// CAS digest of base file `i`'s checked-out content: the Git blob, or
+    /// for files converted by `.gitattributes` the bytes import stored.
+    fn content(&self, i: u32) -> io::Result<rfs_store::Digest> {
+        let n = self.idx.node(i);
+        match self.idx.converted(i) {
+            Some(d) => {
+                let d = rfs_store::Digest(d);
+                if !self.blobs.cas().contains(&d) {
+                    eprintln!(
+                        "rfsd: converted content of {} missing from the CAS; re-import",
+                        self.idx.path(i).display()
+                    );
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                Ok(d)
+            }
+            None => self.blobs.ensure(n.proj(), &n.oid()),
+        }
     }
 
     fn new_fh(&self) -> u64 {
@@ -992,7 +1014,7 @@ impl Filesystem for RfsFs {
                     if n.kind() != Kind::File {
                         return Err(Errno::EISDIR);
                     }
-                    let d = self.blobs.ensure(n.proj(), &n.oid()).map_err(err)?;
+                    let d = self.content(i).map_err(err)?;
                     let blob = self.blobs.cas().path(&d);
                     Ok((File::open(&blob).map_err(err)?, true, blob))
                 }
@@ -1216,7 +1238,10 @@ impl Filesystem for RfsFs {
         let r = match self.lookup_ino(ino.0) {
             Ok((_, Src::Base(i))) if self.idx.node(i).kind() == Kind::File => {
                 let n = self.idx.node(i);
-                self.blobs.hash(n.proj(), &n.oid()).map_err(err)
+                match self.idx.converted(i) {
+                    Some(d) => Ok(rfs_store::Digest(d)),
+                    None => self.blobs.hash(n.proj(), &n.oid()).map_err(err),
+                }
             }
             Ok(_) => Err(Errno::from_i32(libc::ENODATA)),
             Err(e) => Err(e),

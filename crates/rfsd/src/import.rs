@@ -13,7 +13,7 @@
 //! would have checked out. V2 diffs the imported tree against a real checkout.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,6 +22,8 @@ use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
+
+use rfs_store::cas::Cas;
 
 use crate::blobs::{unhex20, CatFile};
 use crate::index::{Builder, Entry, Kind};
@@ -108,9 +110,145 @@ fn resolve_rev(gitdir: &Path, rev: &str) -> Result<String> {
 
 struct Listed {
     entries: Vec<(Vec<u8>, Entry)>,
+    converted: usize,
 }
 
-fn list_project(gitdir: &Path, rev: &str, proj: u32, prefix: &str) -> Result<Listed> {
+/// Run `cmd` feeding `input` on stdin from a thread (so large outputs can't
+/// deadlock against a full stdin pipe); returns the child and its stdout.
+fn pipe_through(
+    mut cmd: Command,
+    input: Vec<u8>,
+) -> Result<(std::process::Child, BufReader<std::process::ChildStdout>)> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let out = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
+    Ok((child, out))
+}
+
+fn git_config(gitdir: &Path, key: &str) -> Option<String> {
+    let o = git(gitdir)
+        .args(["config", "--get", key])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
+}
+
+/// Files whose checkout differs from the Git blob because of
+/// `.gitattributes` (or `core.autocrlf`/`core.eol`): `eol=crlf`, a `filter`,
+/// `ident` or `working-tree-encoding`. Found by `git check-attr`, with
+/// attributes read from the commit itself (`--attr-source`), as a checkout of
+/// that commit would. Their checked-out bytes come from `git cat-file
+/// --filters` (the same conversion code `git checkout` runs), go into the
+/// CAS, and the entry carries their size and BLAKE3.
+///
+/// Replay-divergence risk (design E8): a conversion git applies that this
+/// misses. V2 found 617 such files in AOSP 16 (all `eol=crlf`); the tree
+/// diff against a real checkout is the check.
+fn convert(
+    gitdir: &Path,
+    commit: &str,
+    files: &[(usize, Vec<u8>)],
+    entries: &mut [(Vec<u8>, Entry)],
+    cas: &Cas,
+) -> Result<usize> {
+    let autocrlf = matches!(git_config(gitdir, "core.autocrlf").as_deref(), Some("true"));
+    let crlf_default = autocrlf || git_config(gitdir, "core.eol").as_deref() == Some("crlf");
+    let mut input = Vec::new();
+    for (_, rel) in files {
+        input.extend_from_slice(rel);
+        input.push(0);
+    }
+    const ATTRS: [&str; 5] = ["eol", "text", "filter", "ident", "working-tree-encoding"];
+    let mut cmd = git(gitdir);
+    cmd.arg(format!("--attr-source={commit}"))
+        .args(["check-attr", "-z", "--stdin"])
+        .args(ATTRS);
+    let (mut child, mut out) = pipe_through(cmd, input)?;
+    let mut buf = Vec::new();
+    out.read_to_end(&mut buf)?;
+    if !child.wait()?.success() {
+        bail!("{}: git check-attr failed", gitdir.display());
+    }
+    // Output: <path> NUL <attr> NUL <value> NUL, ATTRS.len() per path, in order.
+    let fields: Vec<&[u8]> = buf.split(|&b| b == 0).collect();
+    let mut cand = Vec::new();
+    for (k, (i, rel)) in files.iter().enumerate() {
+        let base = k * ATTRS.len() * 3;
+        let get = |a: usize| -> Result<&[u8]> {
+            let f = fields
+                .get(base + a * 3..base + a * 3 + 3)
+                .ok_or_else(|| anyhow!("short check-attr output"))?;
+            if f[0] != rel.as_slice() || f[1] != ATTRS[a].as_bytes() {
+                bail!("check-attr output out of order");
+            }
+            Ok(f[2])
+        };
+        let set = |v: &[u8]| v != b"unspecified" && v != b"unset";
+        let needs = get(0)? == b"crlf"
+            || set(get(2)?)
+            || get(3)? == b"set"
+            || set(get(4)?)
+            || (crlf_default && get(1)? != b"unset");
+        if needs {
+            if rel.contains(&b'\n') {
+                bail!("path with newline needs conversion: {}", String::from_utf8_lossy(rel));
+            }
+            cand.push((*i, rel.clone()));
+        }
+    }
+    if cand.is_empty() {
+        return Ok(0);
+    }
+    // One `git cat-file --filters` per file: in --batch mode git (2.43)
+    // prints the blob's size in the header but the converted bytes after it.
+    let mut changed = 0;
+    let mut raw = CatFile::spawn(gitdir)?;
+    for (i, rel) in &cand {
+        let e = &mut entries[*i].1;
+        let mut cmd = git(gitdir);
+        cmd.arg(format!("--attr-source={commit}"))
+            .args(["cat-file", "--filters"])
+            .arg(format!("--path={}", String::from_utf8_lossy(rel)))
+            .arg(crate::blobs::hex(&e.oid))
+            .stdout(Stdio::piped());
+        if std::str::from_utf8(rel).is_err() {
+            bail!("non-UTF-8 path needs conversion: {}", String::from_utf8_lossy(rel));
+        }
+        let mut child = cmd.spawn()?;
+        let mut out = child.stdout.take().unwrap();
+        let mut bytes = Vec::new();
+        out.read_to_end(&mut bytes)?;
+        if !child.wait()?.success() {
+            bail!(
+                "{}: git cat-file --filters {} failed",
+                gitdir.display(),
+                String::from_utf8_lossy(rel)
+            );
+        }
+        let d = cas.put_bytes(&bytes)?;
+        let size = bytes.len() as u64;
+        let differs = size != e.size || {
+            let rs = raw.request(&e.oid)?;
+            let rd = rfs_store::Digest::of_reader((&mut raw.stdout).take(rs))?;
+            raw.finish()?;
+            rd != d
+        };
+        if differs {
+            e.size = size;
+            e.converted = Some(d.0);
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+fn list_project(gitdir: &Path, rev: &str, proj: u32, prefix: &str, cas: &Cas) -> Result<Listed> {
     let commit = resolve_rev(gitdir, rev)?;
     let mut child = git(gitdir)
         .args(["ls-tree", "-r", "-l", "-z", "--full-tree", &commit])
@@ -119,6 +257,8 @@ fn list_project(gitdir: &Path, rev: &str, proj: u32, prefix: &str) -> Result<Lis
     let mut rd = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
     let mut entries = Vec::new();
     let mut links: Vec<(usize, [u8; 20])> = Vec::new();
+    let mut files: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut attrs = gitdir.join("info/attributes").is_file();
     let mut rec = Vec::new();
     loop {
         rec.clear();
@@ -145,6 +285,8 @@ fn list_project(gitdir: &Path, rev: &str, proj: u32, prefix: &str) -> Result<Lis
         match *mode {
             "100644" | "100755" | "100664" => {
                 let oid = unhex20(oid).ok_or_else(|| anyhow!("bad oid {oid}"))?;
+                attrs |= path.rsplit(|&b| b == b'/').next() == Some(b".gitattributes".as_slice());
+                files.push((entries.len(), path.to_vec()));
                 entries.push((
                     full,
                     Entry {
@@ -154,6 +296,8 @@ fn list_project(gitdir: &Path, rev: &str, proj: u32, prefix: &str) -> Result<Lis
                         oid,
                         proj,
                         link: Vec::new(),
+                        converted: None,
+                        readonly: false,
                     },
                 ));
             }
@@ -170,6 +314,13 @@ fn list_project(gitdir: &Path, rev: &str, proj: u32, prefix: &str) -> Result<Lis
     if !child.wait()?.success() {
         bail!("{}: git ls-tree {commit} failed", gitdir.display());
     }
+    let crlf_config = git_config(gitdir, "core.autocrlf").as_deref() == Some("true")
+        || git_config(gitdir, "core.eol").as_deref() == Some("crlf");
+    let converted = if attrs || crlf_config {
+        convert(gitdir, &commit, &files, &mut entries, cas)?
+    } else {
+        0
+    };
     if !links.is_empty() {
         let mut cat = CatFile::spawn(gitdir)?;
         for (i, oid) in links {
@@ -182,7 +333,7 @@ fn list_project(gitdir: &Path, rev: &str, proj: u32, prefix: &str) -> Result<Lis
             entries[i].1 = e;
         }
     }
-    Ok(Listed { entries })
+    Ok(Listed { entries, converted })
 }
 
 /// `dest`'s symlink target pointing at `src` (both relative to the client
@@ -218,6 +369,8 @@ fn clean_rel(p: &str) -> Result<String> {
 #[derive(Debug)]
 pub struct Summary {
     pub projects: usize,
+    /// Files whose checkout differs from the blob (.gitattributes).
+    pub converted: usize,
     pub skipped: usize,
     pub entries: usize,
     pub secs: f64,
@@ -227,6 +380,8 @@ pub struct Options<'a> {
     pub top: &'a Path,
     pub manifest: &'a Path,
     pub index: &'a Path,
+    /// Store whose CAS receives converted (checked-out) content.
+    pub store: &'a Path,
     pub jobs: usize,
 }
 
@@ -257,6 +412,7 @@ pub fn import(o: &Options) -> Result<Summary> {
     for (_, _, g) in &todo {
         b.add_project(g.clone());
     }
+    let cas = Cas::new(o.store.join("cas"));
     let next = AtomicUsize::new(0);
     let times: Mutex<Vec<(f64, usize, String)>> = Mutex::new(Vec::new());
     let t_list = Instant::now();
@@ -267,7 +423,7 @@ pub fn import(o: &Options) -> Result<Summary> {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some((p, path, gitdir)) = todo.get(i) else { break };
                 let t = Instant::now();
-                let r = list_project(gitdir, &p.revision, i as u32, path);
+                let r = list_project(gitdir, &p.revision, i as u32, path, &cas);
                 let n = r.as_ref().map(|l| l.entries.len()).unwrap_or(0);
                 times.lock().unwrap().push((t.elapsed().as_secs_f64(), n, path.clone()));
                 results.lock().unwrap()[i] = Some(r);
@@ -287,9 +443,11 @@ pub fn import(o: &Options) -> Result<Summary> {
         eprintln!("  {secs:7.1} s {n:8} entries  {path}");
     }
     let t_build = Instant::now();
+    let mut converted = 0;
     for (i, r) in results.into_inner().unwrap().into_iter().enumerate() {
         let (p, path, gitdir) = &todo[i];
         let listed = r.unwrap().with_context(|| format!("project {}", p.name))?;
+        converted += listed.converted;
         b.insert(path.as_bytes(), Entry::dir())?;
         for (fp, e) in listed.entries {
             b.insert(&fp, e)?;
@@ -303,11 +461,13 @@ pub fn import(o: &Options) -> Result<Summary> {
     for (p, path, _) in &todo {
         for (src, dest) in &p.copyfiles {
             let src = format!("{path}/{}", clean_rel(src)?);
-            let e = b
+            let mut e = b
                 .get(src.as_bytes())
                 .filter(|e| e.kind == Kind::File)
                 .cloned()
                 .ok_or_else(|| anyhow!("copyfile source {src} is not a file"))?;
+            // repo's _CopyFile makes the copy read-only.
+            e.readonly = true;
             b.insert(clean_rel(dest)?.as_bytes(), e)?;
         }
         for (src, dest) in &p.linkfiles {
@@ -329,6 +489,7 @@ pub fn import(o: &Options) -> Result<Summary> {
     eprintln!("rfsd import: index write {:.1} s", t_write.elapsed().as_secs_f64());
     Ok(Summary {
         projects: todo.len(),
+        converted,
         skipped,
         entries: b.len(),
         secs: t0.elapsed().as_secs_f64(),

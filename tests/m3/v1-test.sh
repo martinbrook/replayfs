@@ -3,7 +3,8 @@
 # client, no AOSP needed. Runs as root (FUSE passthrough, mount namespace).
 #
 #  1. import a 3-project client (nested project, copyfile, linkfile,
-#     symlink, exec bit) -> tree identical to `git archive` of each project
+#     symlink, exec bit, .gitattributes eol=crlf and ident) -> tree and
+#     content identical to a `git clone` checkout of each project
 #  2. user.rfs.blake3 answers without storing the blob, and names the CAS
 #     blob an open later fetches (design E1)
 #  3. upper layer: append, unlink, rename, mkdir, rmdir + recreate (opaque),
@@ -61,6 +62,10 @@ printf '#!/bin/sh\necho run\n' > "$WORK/s/lib/run.sh"; chmod +x "$WORK/s/lib/run
 ln -s a.txt "$WORK/s/lib/link"
 head -c 3000000 /dev/urandom > "$WORK/s/lib/big.bin"
 echo n > "$WORK/s/nested/n.txt"
+# Checkout conversions (V2 found 617 eol=crlf files in AOSP 16).
+printf '*.bat eol=crlf\n*.id ident\n*.txt text=auto\n' > "$WORK/s/lib/.gitattributes"
+printf 'echo one\necho two\n' > "$WORK/s/lib/dir/w.bat"
+printf 'rev $Id$ end\n' > "$WORK/s/lib/v.id"
 mkproj proj "$WORK/s/proj"; mkproj extra/lib "$WORK/s/lib"; mkproj extra/lib/nested "$WORK/s/nested"
 cat > "$WORK/manifest.xml" <<X
 <manifest><default revision="main"/>
@@ -73,19 +78,21 @@ cat > "$WORK/manifest.xml" <<X
   <project name="not/synced" path="not/synced"/>
 </manifest>
 X
-"$RFSD" import --top "$C" --manifest "$WORK/manifest.xml" --index "$WORK/index" -j 4
-REF=$WORK/ref
+"$RFSD" import --top "$C" --manifest "$WORK/manifest.xml" --index "$WORK/index" --store "$WORK/store" -j 4
+REF=$WORK/ref   # what repo sync would check out: real git checkouts
 for p in proj extra/lib extra/lib/nested; do
-  mkdir -p "$REF/$p"; git -c tar.umask=0022 --git-dir="$C/.repo/projects/$p.git" archive main | tar -x -C "$REF/$p"
+  mkdir -p "$REF/$p"; (umask 022; git -c core.autocrlf=false clone -q "$C/.repo/projects/$p.git" "$REF/$p")
 done
-cp "$REF/extra/lib/a.txt" "$REF/COPIED"; mkdir -p "$REF/links"; ln -s ../extra/lib/dir "$REF/links/dir"; mkdir "$REF/out"
+cp "$REF/extra/lib/a.txt" "$REF/COPIED"; chmod a-w "$REF/COPIED"
+mkdir -p "$REF/links"; ln -s ../extra/lib/dir "$REF/links/dir"; mkdir "$REF/out"
+grep -q $'\r' "$REF/extra/lib/dir/w.bat" || fail "test setup: git did not convert w.bat"
 mount_rfsd upper
 listing() { (cd "$1" && find . \( -name .git -o -name .repo \) -prune -o -printf '%P %y %l\n' | sort
              cd "$1" && find . \( -name .git -o -name .repo \) -prune -o -type f -printf '%P %s %m\n' | sort); }
-diff <(listing "$REF") <(listing "$MNT") || fail "tree differs from git archive"
+diff <(listing "$REF") <(listing "$MNT") || fail "tree differs from a git checkout"
 [ "$(readlink "$MNT/proj/.git")" = "$C/.repo/projects/proj.git" ] || fail ".git symlink"
 [ "$(readlink "$MNT/.repo")" = "$C/.repo" ] || fail ".repo symlink"
-pass "tree identical to git archive ($(listing "$MNT" | wc -l) lines), .git and .repo point at the client"
+pass "tree identical to git checkouts ($(listing "$MNT" | wc -l) lines, incl. eol=crlf, ident, read-only copyfile)"
 
 echo "== 2. OID hash xattr"
 xhex() { python3 -c 'import os,sys; print(os.getxattr(sys.argv[1], "user.rfs.blake3").hex())' "$1"; }
@@ -95,7 +102,13 @@ H=$(xhex "$MNT/extra/lib/dir/c.txt")
 cmp -s "$WORK/store/cas/${H:0:2}/${H:2}" "$REF/extra/lib/dir/c.txt" || fail "xattr hash does not name the served blob"
 python3 -c 'import os,sys; assert os.listxattr(sys.argv[1]) == []' "$MNT/extra/lib/a.txt" || fail "xattr listed"
 cmp -s "$MNT/extra/lib/big.bin" "$REF/extra/lib/big.bin" || fail "big blob"
+H=$(xhex "$MNT/extra/lib/dir/w.bat")
+cmp -s "$WORK/store/cas/${H:0:2}/${H:2}" "$REF/extra/lib/dir/w.bat" || fail "xattr of a converted file must name its checked-out bytes"
 pass "user.rfs.blake3 = BLAKE3 of the served blob, computed without storing it; not listed"
+(cd "$REF" && find . \( -name .git -o -name .repo \) -prune -o -type f -print0 | sort -z | xargs -0 sha256sum) > "$WORK/ref.sha"
+(cd "$MNT" && find . \( -name .git -o -name .repo \) -prune -o -type f -print0 | sort -z | xargs -0 sha256sum) > "$WORK/mnt.sha"
+diff "$WORK/ref.sha" "$WORK/mnt.sha" || fail "content differs from a git checkout"
+pass "content of every file identical to the git checkouts (eol=crlf and ident converted)"
 
 echo "== 3. upper layer"
 B0=$(stat -c %Y "$MNT/extra/lib")
@@ -107,7 +120,7 @@ python3 -c 'import os,sys
 try: os.getxattr(sys.argv[1], "user.rfs.blake3"); sys.exit(1)
 except OSError: pass' "$MNT/extra/lib/a.txt" || fail "edited file still has the base hash"
 rm "$MNT/extra/lib/dir/b.txt"
-[ ! -e "$MNT/extra/lib/dir/b.txt" ] && [ "$(ls "$MNT/extra/lib/dir")" = c.txt ] || fail "unlink"
+[ ! -e "$MNT/extra/lib/dir/b.txt" ] && [ "$(ls "$MNT/extra/lib/dir" | tr '\n' ' ')" = "c.txt w.bat " ] || fail "unlink"
 mv "$MNT/extra/lib/run.sh" "$MNT/extra/lib/run2.sh"
 [ ! -e "$MNT/extra/lib/run.sh" ] && [ "$("$MNT/extra/lib/run2.sh")" = run ] || fail "rename"
 mkdir "$MNT/extra/new"; echo x > "$MNT/extra/new/f"; [ "$(cat "$MNT/extra/new/f")" = x ] || fail "mkdir/create"

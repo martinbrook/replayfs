@@ -15,7 +15,7 @@ V4, so <= 18,440 s); full-droid replay on the VM's disks no slower than run 6
 | Piece | File | What it does |
 |---|---|---|
 | Base index | `index.rs` | One mmap'd file per checkout: 64-byte nodes in breadth-first order (children contiguous, sorted, so lookup is a binary search), a project table, a string table. Inode = node + 1. |
-| Import | `import.rs` | `rfsd import --top <client> --manifest <resolved.xml> --index <f>`: `git ls-tree -r -l -z` per project in parallel, symlink targets via `cat-file`, `copyfile`/`linkfile` as repo applies them, `<project>/.git` -> its git dir, `.repo` -> the client's, empty `out/` as mount point. Honours `.repo/project.list`. |
+| Import | `import.rs` | `rfsd import --top <client> --manifest <resolved.xml> --index <f> --store <s>`: `git ls-tree -r -l -z` per project in parallel, symlink targets via `cat-file`, checkout conversions from `.gitattributes` (below), `copyfile` (read-only, as repo makes it)/`linkfile` as repo applies them, `<project>/.git` -> its git dir, `.repo` -> the client's, empty `out/` as mount point. Honours `.repo/project.list`. |
 | Fetch + bridge | `blobs.rs` | Long-lived `git cat-file --batch` per project; blobs stream into the existing CAS (`<store>/cas`). `<store>/gitbridge` (the M1+ shared hash table) maps Git OID -> BLAKE3. |
 | Filesystem | `fs.rs` | `fuser` 0.18, multi-threaded with `clone_fd`. Base entries/attrs cached by the kernel for a day, negative entries too; upper attrs not cached. Passthrough on the CAS blob (base) or the upper file. Upper layer with copy-up (reflink from the CAS), whiteouts and opaque dirs (journal `<state>/whiteouts`), change log `<state>/changes.jsonl` (op, path, pid, comm), `--strict-ro` (EROFS). |
 | Fixed path | `shell.rs` | `sudo rfsd shell --mnt M --out O -- cmd`: new mount namespace, checkout bind-mounted at `/rfs/src`, real `out/` at `/rfs/src/out` (C1), drops to `SUDO_UID`, execs. |
@@ -28,7 +28,11 @@ sudo rfsd mount --index /srv/rfs2/m3/index --store /srv/rfs2/work/m3 \
 sudo rfsd shell --mnt /rfs/mnt/aosp --out /srv/rfs2/m3/out -- bash
 ```
 
-Found while building (kernel 6.18):
+Found while building (kernel 6.18, git 2.43):
+
+- `git cat-file --batch --filters` prints the blob's size in the header but
+  the converted bytes after it, so conversions run one `cat-file --filters`
+  per file (617 in AOSP 16).
 
 - `FOPEN_KEEP_CACHE` together with `FOPEN_PASSTHROUGH` fails the open with EIO.
 - The kernel allows one passthrough backing file per inode at a time; a second
@@ -69,7 +73,7 @@ Records made before M3 hold `/home/vgrade/aosp` paths and don't replay at
 | E5 | Soong's finder misses a new file (directory mtime) | Any change in a directory moves its mtime; V1 step 3. |
 | E6 | Paths inside the namespace differ (eBPF path walk, mountinfo) | V1 step 5 with `RFS_TRACER=dual`: 16/16 actions agree. `/proc/self/mountinfo` and `/etc/mtab` show two extra mounts; actions reading them record it. |
 | E7 | `st_dev`/`st_ino` differ from a real FS | Stable per index; V2/V3 compare outputs with a native build. |
-| E8 | Imported tree differs from `repo sync` | V1 step 1 (vs `git archive`); V2 diffs the AOSP tree against the real checkout. |
+| E8 | Imported tree differs from `repo sync` | V2 found it: 617 AOSP 16 files with `eol=crlf` (angle, python, cronet, zstd, mesa3d...) were served as LF blobs, and the one copyfile destination was writable. Import now finds files whose checkout differs (`git check-attr` with `--attr-source=<commit>`: `eol=crlf`, `filter`, `ident`, `working-tree-encoding`, or `core.autocrlf`/`core.eol=crlf`), takes their bytes from `git cat-file --filters` (git's own checkout conversion), stores them in the CAS and records their size and BLAKE3 in the index; copyfile destinations are read-only. V1 step 1 compares against `git clone` checkouts (content too); V2 diffs the AOSP tree against the real checkout. Not covered: a smudge filter that is configured but behaves differently in `git checkout` than in `cat-file --filters` (git-lfs: AOSP uses none). |
 | E9 | Directory `nlink` | Reported as 1 so `find` doesn't use the leaf optimisation. |
 
 ## 4. Validation
