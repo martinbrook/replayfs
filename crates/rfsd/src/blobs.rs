@@ -16,6 +16,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use rfs_store::cas::Cas;
@@ -103,6 +104,10 @@ fn bridge_key(oid: &[u8; 20]) -> hashindex::Key {
     h.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
+/// Idle `cat-file` processes kept across all projects (two pipes each). AOSP
+/// has ~1,000 projects, so one per project would use ~2,000 descriptors.
+const MAX_IDLE: usize = 128;
+
 pub struct Blobs {
     cas: Cas,
     bridge: hashindex::Index,
@@ -112,6 +117,7 @@ pub struct Blobs {
     /// Owner for what rfsd (root) creates in the store, so the user's
     /// `rfsd import` and `rfs-exec` can keep writing to the same store.
     owner: Option<(u32, u32)>,
+    idle: AtomicUsize,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -142,6 +148,7 @@ impl Blobs {
             gitdirs,
             pools,
             owner,
+            idle: AtomicUsize::new(0),
         };
         b.chown(store);
         b.chown(&store.join("gitbridge"));
@@ -160,13 +167,19 @@ impl Blobs {
         let p = proj as usize;
         let gitdir = self.gitdirs.get(p).ok_or_else(|| bad("no project for blob"))?;
         let mut cat = match self.pools[p].lock().unwrap().pop() {
-            Some(c) => c,
+            Some(c) => {
+                self.idle.fetch_sub(1, Ordering::Relaxed);
+                c
+            }
             None => CatFile::spawn(gitdir)?,
         };
         let r = f(&mut cat);
         // A failed exchange may leave the pipe mid-object: drop that process.
-        if r.is_ok() {
+        // Past the idle cap, drop it too (its project respawns on demand).
+        if r.is_ok() && self.idle.fetch_add(1, Ordering::Relaxed) < MAX_IDLE {
             self.pools[p].lock().unwrap().push(cat);
+        } else if r.is_ok() {
+            self.idle.fetch_sub(1, Ordering::Relaxed);
         }
         r
     }

@@ -47,6 +47,22 @@ fn env_u32(k: &str) -> Option<u32> {
     std::env::var(k).ok()?.parse().ok()
 }
 
+/// The daemon holds a passthrough backing file per open file and git pipes
+/// per project: lift the soft descriptor limit (1,024 by default) to the
+/// hard one.
+fn raise_nofile() {
+    let mut r = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 && r.rlim_cur < r.rlim_max {
+            r.rlim_cur = r.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let mut all: Vec<String> = std::env::args().skip(1).collect();
     if all.is_empty() {
@@ -84,6 +100,7 @@ fn main() -> Result<()> {
             );
         }
         "mount" => {
+            raise_nofile();
             let index = PathBuf::from(a.req("--index")?);
             let store = PathBuf::from(a.req("--store")?);
             let upper = PathBuf::from(a.req("--upper")?);
