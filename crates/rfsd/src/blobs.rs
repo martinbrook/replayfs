@@ -109,6 +109,9 @@ pub struct Blobs {
     gitdirs: Vec<PathBuf>,
     /// A small pool of `cat-file` processes per project, spawned on demand.
     pools: Vec<Mutex<Vec<CatFile>>>,
+    /// Owner for what rfsd (root) creates in the store, so the user's
+    /// `rfsd import` and `rfs-exec` can keep writing to the same store.
+    owner: Option<(u32, u32)>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -131,14 +134,18 @@ pub fn stats() -> Stats {
 impl Blobs {
     /// `store` is the replayfs store root (CAS in `<store>/cas`, bridge in
     /// `<store>/gitbridge`).
-    pub fn open(store: &Path, gitdirs: Vec<PathBuf>) -> io::Result<Blobs> {
+    pub fn open(store: &Path, gitdirs: Vec<PathBuf>, owner: Option<(u32, u32)>) -> io::Result<Blobs> {
         let pools = gitdirs.iter().map(|_| Mutex::new(Vec::new())).collect();
-        Ok(Blobs {
+        let b = Blobs {
             cas: Cas::new(store.join("cas")),
             bridge: hashindex::Index::open(store.join("gitbridge"), hashindex::DEFAULT_SLOTS)?,
             gitdirs,
             pools,
-        })
+            owner,
+        };
+        b.chown(store);
+        b.chown(&store.join("gitbridge"));
+        Ok(b)
     }
 
     pub fn cas(&self) -> &Cas {
@@ -180,8 +187,19 @@ impl Blobs {
             s.fetched_bytes += size;
             Ok(d)
         })?;
+        // The CAS may have created its root and the shard dir as root.
+        let blob = self.cas.path(&d);
+        for p in blob.ancestors().take(3) {
+            self.chown(p);
+        }
         self.bridge.put(&bridge_key(oid), &d.0);
         Ok(d)
+    }
+
+    fn chown(&self, p: &Path) {
+        if let Some((u, g)) = self.owner {
+            let _ = std::os::unix::fs::lchown(p, Some(u), Some(g));
+        }
     }
 
     /// BLAKE3 of blob `oid`, without storing its content.

@@ -114,7 +114,8 @@ fn main() -> Result<()> {
             let gitdirs = (0..idx.n_projects())
                 .map(|p| idx.project(p).unwrap().to_owned())
                 .collect();
-            let blobs = Blobs::open(&store, gitdirs)?;
+            let owner = (uid != 0).then_some((uid, gid));
+            let blobs = Blobs::open(&store, gitdirs, owner)?;
             let fsys = fs::RfsFs::new(
                 idx,
                 blobs,
