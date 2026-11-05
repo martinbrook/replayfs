@@ -92,9 +92,11 @@ Records made before M3 hold `/home/vgrade/aosp` paths and don't replay at
   outputs bit-identical to record and plain, 0 source writes. Times (run 2,
   warm): record 310 s, plain 270 s, replay 80 s vs 70 s native (72 s of it
   Ninja startup). Run 1 replay was 261 s before 9d5ff4c (upper dir attr TTL).
-- **V3 (VM, about 5 h):** full-droid plain build on FUSE (<= 18,440 s);
-  `changes.jsonl` is the read-only source check (Soong, Kati and nsjail
-  included).
+- **V3 (VM, passed 2026-11-05):** full-droid plain build on FUSE, `-j32`
+  from an empty `out/`: 18,084 s vs 16,774 s native (+7.8%, target <= 18,440
+  s), Soong 345 s on top; 223,514 edges, rc 0. `changes.jsonl` empty: Soong,
+  Kati, nsjail and all actions wrote nothing to the source tree. The CAS grew
+  by 5.8 GB of the tree's 89 GiB.
 - **V4 (VM, about 6 h):** full-droid eBPF record on FUSE, cold and warm replay
   (<= 7,080 s; also reported against run D 3,175 s and run K 1,432 s), share of
   checks answered by `oid`, output hashes against run B.
