@@ -67,6 +67,38 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d10"></a>
+
+## D10. M3: index format, fetch source and `.git` (C2-C4)
+
+**Milestone:** M3. **Decided:** 2026-11-06 by martin.
+
+C2: the base index is rfsd's own flat mmap format, not rkyv or LMDB (plan 3.2). C3: M3 fetches blobs from the local repo client, not a blobless promisor clone (plan 3.2; blob sizes for `ls-tree -l` are the open problem for M5). C4: each project's `.git` is a symlink to its git dir, with no partial-clone presentation, index or fsmonitor (plan 3.3; M5). See [m3-design.md section 2](m3-design.md#2-contradictions-with-the-plan).
+
+**Replay-divergence risk:** none beyond design E1 and E8, which V1 and V2 test.
+
+<a id="d9"></a>
+
+## D9. M3: the 2-minute checkout target is met by incremental import
+
+**Milestone:** M3. **Decided:** 2026-11-06 by martin.
+
+A cold first import of AOSP 16 takes ~310 s on the VM's HDD pool (random reads of tree objects and blob headers; more jobs don't help). `rfsd import` keeps each project's listing in `<store>/importcache`, keyed by git version, commit, project path and checkout-conversion config, so a re-import after `repo sync` relists only projects that moved. The first cold import stays a known limit until an index is served (M5/M6).
+
+**Replay-divergence risk:** a stale cached listing would serve an old tree. The key covers every input of the listing; converted content must still be in the CAS or the entry is ignored; V1 checks cached, uncached and post-commit imports give the same index.
+
+<a id="d8"></a>
+
+## D8. M3: `out/` stays a real directory until M4 (contradicts plan 3.2)
+
+**Milestone:** M3. **Decided:** 2026-11-03 by martin.
+
+Plan 3.2 puts `out/` in rfsd's upper layer. In M3 `out/` is a real XFS directory bind-mounted at `/rfs/src/out` inside `rfsd shell`'s namespace; it moves into rfsd with M4's replayed-output layer, so that layer is built once.
+
+**Why:** reflink replay and Ninja's millions of `out/` stats stay native, which keeps the M3 build and replay targets realistic.
+
+**Replay-divergence risk:** none from the choice itself: outputs live on the same filesystem as in M1/M2. Writes that land in the source tree instead of `out/` go to the upper layer and are logged in `changes.jsonl`.
+
 <a id="d7"></a>
 
 ## D7. Hash-cache seeding on by default

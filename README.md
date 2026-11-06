@@ -9,6 +9,7 @@ A SourceFS-style virtual filesystem with build-step record/replay for AOSP (Soon
 | `rfs-store` | BLAKE3 CAS, stat-keyed hash cache, `ActionRecord` store keyed on `key0` |
 | `rfs-trace` | ptrace + seccomp tracer: reads (incl. ENOENT lookups and readdir), writes |
 | `rfs-exec` | Ninja action wrapper: lookup → replay, or run under the tracer and record |
+| `rfsd` | M3 FUSE daemon: virtual checkout from a repo client's Git trees (`import`, `mount`, `shell`) |
 
 Plus a small Ninja patch (`third_party/ninja/`) adding `NINJA_ACTION_WRAPPER`.
 
@@ -36,4 +37,5 @@ tail $HOME/.cache/replayfs/log/exec.jsonl  # hit / miss / uncacheable, with reas
 - [docs/decisions.md](docs/decisions.md): decisions taken, and where M0 deviates from the plan
 - [docs/m0-design.md](docs/m0-design.md): how recording and lookup work, replay-divergence risks, exit-test results
 - [docs/m2-design.md](docs/m2-design.md): M2 eBPF tracer (eBPF reads + seccomp-notify writes, rfs-traced daemon, dual mode), replay risks, validation
+- [docs/m3-design.md](docs/m3-design.md): M3 virtual checkout (`rfsd`: base index from Git trees, lazy fetch, passthrough, upper layer, `/rfs/src` namespace, OID input checks), replay risks, validation
 - [docs/m0-aosp.md](docs/m0-aosp.md): running the exit test on an AOSP module, and where that deviates from the plan

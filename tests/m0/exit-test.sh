@@ -15,6 +15,8 @@
 #                                       else replays; outputs match plain build
 #
 # Usage: tests/m0/exit-test.sh   (builds rfs-exec and patched ninja if needed)
+# M3: SRC=<checkout of tests/m0/proj> B=<build dir> runs it on sources that
+# are already in place (an rfsd virtual checkout) instead of a copy.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$ROOT/tests/m0/work}
@@ -26,16 +28,20 @@ RFS_EXEC=$ROOT/target/release/rfs-exec
 
 rm -rf "$WORK"
 mkdir -p "$WORK"
-cp -r "$ROOT/tests/m0/proj" "$WORK/src"
-mkdir -p "$WORK/src/shadow"
-export RFS_STORE=$WORK/store RFS_ROOT=$WORK/src:$WORK/build
-B=$WORK/build
+if [ -n "${SRC:-}" ]; then
+  S=$SRC; B=${B:?B= is required with SRC=}
+else
+  S=$WORK/src; B=$WORK/build
+  cp -r "$ROOT/tests/m0/proj" "$S"
+fi
+mkdir -p "$S/shadow"
+export RFS_STORE=${RFS_STORE:-$WORK/store} RFS_ROOT=$S:$B
 LOG=$RFS_STORE/log/exec.jsonl
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok:   $*"; }
 
-configure() { rm -rf "$B"; cmake -S "$WORK/src" -B "$B" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" >/dev/null; }
+configure() { rm -rf "$B"; cmake -S "$S" -B "$B" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" >/dev/null; }
 outputs() {
   (cd "$B" && find . -type f \( -name '*.o' -o -name '*.a' -o -name demo -o -name other -o -path './gen/*' \) \
      | sort | xargs sha256sum)
@@ -70,7 +76,7 @@ configure; m=$(mark); wrapped
 pass "$TOTAL/$TOTAL replayed, bit-identical"
 
 echo "== 3. touch include/config.h (content unchanged)"
-sleep 1; touch "$WORK/src/include/config.h"
+sleep 1; touch "$S/include/config.h"
 PRED=$("$NINJA" -C "$B" -n | grep -c '^\[' || true)
 m=$(mark); wrapped
 since "$m"
@@ -79,7 +85,7 @@ since "$m"
 pass "ninja reran $PRED actions, all replayed (content unchanged)"
 
 echo "== 4. edit include/config.h"
-sed -i 's/hello from include/howdy from include/' "$WORK/src/include/config.h"
+sed -i 's/hello from include/howdy from include/' "$S/include/config.h"
 PRED=$("$NINJA" -C "$B" -n | grep -c '^\[' || true)
 m=$(mark); wrapped
 since "$m"
@@ -91,7 +97,7 @@ INCR=$(outputs)
 pass "$PRED predicted actions reran; result matches plain clean build"
 
 echo "== 5. include-path shadowing: add shadow/config.h, clean rebuild"
-echo '#define GREETING "hello from shadow/"' > "$WORK/src/shadow/config.h"
+echo '#define GREETING "hello from shadow/"' > "$S/shadow/config.h"
 EXPECT=$(plain_clean)
 configure; m=$(mark); wrapped
 since "$m"
@@ -102,7 +108,7 @@ MISSES=$(since "$m" | awk '$1=="miss"{print $2}' | sort | tr '\n' ' ')
 pass "negative lookup caught: only main.c.o and demo reran; demo prints: $("$B/demo")"
 
 echo "== 6. glob inside an action: add plugins/gamma.txt, clean rebuild"
-echo gamma > "$WORK/src/plugins/gamma.txt"
+echo gamma > "$S/plugins/gamma.txt"
 EXPECT=$(plain_clean)
 configure; m=$(mark); wrapped
 since "$m"

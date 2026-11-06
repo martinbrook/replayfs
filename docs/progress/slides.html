@@ -14,13 +14,13 @@ section aside{display:none}
 ul,ol{padding-left:1.2em}
 </style></head><body>
 <section id="cover" data-transition="fade" style="background:#14213D;color:#F4F1EA;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px;display:flex;flex-direction:column;justify-content:space-between">
-<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;color:#F0A35E;letter-spacing:2px;text-transform:uppercase">replayfs · status 4 Nov 2026</p>
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;color:#F0A35E;letter-spacing:2px;text-transform:uppercase">replayfs · status 6 Nov 2026</p>
 <div style="display:flex;flex-direction:column;gap:32px">
 <h1 style="font-size:120px;font-weight:700;line-height:1.05">Plan and progress</h1>
-<p style="font-size:44px;line-height:1.3;color:#BFC8D9;width:1400px">Build-step record and replay for AOSP 16 on a virtual checkout. Three of eight milestones done; M3 (FUSE checkout) in progress.</p>
+<p style="font-size:44px;line-height:1.3;color:#BFC8D9;width:1400px">Build-step record and replay for AOSP 16 on a virtual checkout. Four of eight milestones done: M3 (FUSE checkout) passed 6 Nov.</p>
 </div>
 <div style="display:flex;gap:64px">
-<div style="display:flex;flex-direction:column;gap:4px"><p style="font-size:72px;font-weight:700;color:#F0A35E">3 / 8</p><p style="font-size:24px;color:#BFC8D9">milestones done (M0–M2)</p></div>
+<div style="display:flex;flex-direction:column;gap:4px"><p style="font-size:72px;font-weight:700;color:#F0A35E">4 / 8</p><p style="font-size:24px;color:#BFC8D9">milestones done (M0–M3)</p></div>
 <div style="display:flex;flex-direction:column;gap:4px"><p style="font-size:72px;font-weight:700;color:#F0A35E">100.00%</p><p style="font-size:24px;color:#BFC8D9">full-droid actions cacheable</p></div>
 <div style="display:flex;flex-direction:column;gap:4px"><p style="font-size:72px;font-weight:700;color:#F0A35E">7,080 → 722 s</p><p style="font-size:24px;color:#BFC8D9">full-droid replay, first vs best</p></div>
 </div>
@@ -45,10 +45,10 @@ ul,ol{padding-left:1.2em}
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">eBPF tracer</h3>
 <p style="font-size:24px;line-height:1.35;color:#4A5568">0 replayed output diffs on full droid. Record +21% vs plain (target &lt;10%; accepted, revisit in M7).</p>
 </div>
-<div style="display:flex;flex-direction:column;gap:12px;background:#F0A35E;padding:32px;border:2px solid #C4651C;border-radius:16px">
-<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#14213D">M3 · IN PROGRESS</p>
+<div style="display:flex;flex-direction:column;gap:12px;background:#FFFFFF;padding:32px;border:2px solid #2F6FB0;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#2F6FB0">M3 · DONE 6 Nov</p>
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">FUSE virtual checkout</h3>
-<p style="font-size:24px;line-height:1.35;color:#14213D">libbase build and replay pass on FUSE. Full-droid build on FUSE running tonight.</p>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">Full droid on FUSE: plain build +7.8%, replay 1,923 s cold, hit outputs identical, no source writes.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M4 · PLANNED</p>
@@ -71,40 +71,44 @@ ul,ol{padding-left:1.2em}
 <p style="font-size:24px;line-height:1.35;color:#4A5568">Includes the eBPF record overhead revisit (D5).</p>
 </div>
 </div>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6577">Solid = done · orange = in progress · dashed = planned. Numbers measured on the build VM; targets from replayfs-plan.md.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6577">Solid = done · dashed = planned. Numbers measured on the build VM; targets from replayfs-plan.md.</p>
 <aside>M0 and M1 used the ptrace tracer on the real filesystem. M2 swapped in eBPF with the same correctness bar. Between M2 and M3 we spent a few days on replay speed (next slide).</aside>
 </section>
 
-<section id="replay" data-transition="fade" style="background:#F7F5F0;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<section id="replay" data-transition="fade" style="background:#F7F5F0;color:#14213D;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:32px">
 <h2 style="font-size:72px;font-weight:700;line-height:1.1">Full-droid replay time</h2>
-<div style="display:flex;flex-direction:column;gap:20px">
-<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">Run 6 · M1 baseline (HDD)</p><div style="width:1000px;height:44px;background:#9AA3B2;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">7,080 s</p></div>
-<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">B · hash-cache seeding (PR #7)</p><div style="width:763px;height:44px;background:#2F6FB0;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">5,399 s</p></div>
-<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">D · mmap index + zstd, cold (PR #8)</p><div style="width:448px;height:44px;background:#2F6FB0;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">3,175 s</p></div>
-<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">E · same, warm page cache</p><div style="width:320px;height:44px;background:#2F6FB0;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">2,264 s</p></div>
-<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">K · byte-copied depfiles, warm (PR #9)</p><div style="width:202px;height:44px;background:#2F6FB0;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">1,432 s</p></div>
-<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">R2 · RAM disk, warm (SSD upper bound)</p><div style="width:102px;height:44px;background:#2F6FB0;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">722 s</p></div>
-<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px;color:#C4651C;font-weight:600">Target · M4 on tmpfs</p><div style="width:127px;height:44px;border:3px dashed #C4651C;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;color:#C4651C;white-space:nowrap">&lt; 900 s (target)</p></div>
+<div style="display:flex;flex-direction:column;gap:12px">
+<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">Run 6 · M1 baseline (HDD)</p><div style="width:1000px;height:36px;background:#9AA3B2;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">7,080 s</p></div>
+<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">B · hash-cache seeding (PR #7)</p><div style="width:763px;height:36px;background:#2F6FB0;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">5,399 s</p></div>
+<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">D · mmap index + zstd, cold (PR #8)</p><div style="width:448px;height:36px;background:#2F6FB0;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">3,175 s</p></div>
+<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">E · same, warm page cache</p><div style="width:320px;height:36px;background:#2F6FB0;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">2,264 s</p></div>
+<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">K · byte-copied depfiles, warm (PR #9)</p><div style="width:202px;height:36px;background:#2F6FB0;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">1,432 s</p></div>
+<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">R2 · RAM disk, warm (SSD upper bound)</p><div style="width:102px;height:36px;background:#2F6FB0;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">722 s</p></div>
+<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">V4 · M3 on FUSE, cold</p><div style="width:272px;height:36px;background:#14213D;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">1,923 s</p></div>
+<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">V4 · M3 on FUSE, warm</p><div style="width:95px;height:36px;background:#14213D;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">671 s</p></div>
+<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px;color:#C4651C;font-weight:600">Target · M4 on tmpfs</p><div style="width:127px;height:36px;border:3px dashed #C4651C;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;color:#C4651C;white-space:nowrap">&lt; 900 s (target)</p></div>
 </div>
-<p style="font-size:28px;line-height:1.4;color:#4A5568;width:1500px">Every run: 0 of 358,985 outputs differ from run B (RAM run: same 10 non-reproducible image files only). For comparison, source.dev’s launch video claims 4 m 32 s on tmpfs (their number, not ours).</p>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6577">Measured on build VM 101 (32 cores, HDD RAIDZ1). Blue = measured · dashed orange = target. Bars to scale.</p>
-<aside>Cold = first replay after dropping caches; warm = page cache already populated. The RAM-disk run is the best case for an SSD. Remaining limits: one uncacheable 168 s trusty action at the end, ~175 s Ninja startup, and Ninja forking from a 21 GB process.</aside>
+<p style="font-size:28px;line-height:1.4;color:#4A5568;width:1500px">B–R2: 0 of 358,985 outputs differ from run B (RAM: same 10 non-reproducible images). V4: 0 replayed outputs differ from its own record. source.dev claims 4 m 32 s on tmpfs (their number).</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6577">Measured on build VM 101 (32 cores, HDD RAIDZ1). Blue = real FS · navy = FUSE (M3) · dashed = target. Bars to scale.</p>
+<aside>V4 is not like-for-like with D and K: a fresh record on an empty out/, the checkout served by rfsd, and the hash cache already filled by the record. Cold = first replay after dropping caches; warm = page cache already populated. The RAM-disk run is the best case for an SSD. Remaining limits: one uncacheable 168 s trusty action at the end, ~175 s Ninja startup, and Ninja forking from a 21 GB process.</aside>
 </section>
 
-<section id="m3" data-transition="fade" style="background:#14213D;color:#F4F1EA;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:48px">
-<h2 style="font-size:72px;font-weight:700;line-height:1.1">M3 now: FUSE virtual checkout</h2>
-<table style="font-size:28px;color:#F4F1EA">
-<tr style="background:#24345A"><th style="width:40%;text-align:left">Test</th><th style="width:22%;text-align:left">On FUSE</th><th style="width:20%;text-align:left">Compare</th><th style="width:18%;text-align:left">Status</th></tr>
-<tr><td>Import AOSP 16 (1,011 projects, 1.85M entries)</td><td>277 s</td><td>target &lt; 120 s</td><td style="color:#F0A35E">Misses target</td></tr>
+<section id="m3" data-transition="fade" style="background:#14213D;color:#F4F1EA;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<h2 style="font-size:72px;font-weight:700;line-height:1.1">M3 done: FUSE virtual checkout</h2>
+<table style="font-size:26px;color:#F4F1EA">
+<tr style="background:#24345A"><th style="width:42%;text-align:left">Test</th><th style="width:22%;text-align:left">On FUSE (measured)</th><th style="width:22%;text-align:left">Compare</th><th style="width:14%;text-align:left">Status</th></tr>
+<tr><td>Import AOSP 16, re-import after repo sync (D9)</td><td>6.2 s</td><td>target &lt; 120 s</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Import, first ever, cold page cache</td><td>~310 s</td><td>disk-bound, known limit</td><td style="color:#F0A35E">Limit</td></tr>
 <tr><td>Tree served vs real checkout</td><td>0 diffs</td><td>1,847,956 entries</td><td style="color:#8EC1F0">Pass</td></tr>
-<tr><td>libbase record (5,523 actions)</td><td>310 s</td><td>native 290 s</td><td style="color:#8EC1F0">Pass</td></tr>
 <tr><td>libbase replay, all hits, bit-identical</td><td>80 s</td><td>native 70 s</td><td style="color:#8EC1F0">Pass</td></tr>
-<tr><td>Full-droid plain build on FUSE (V3)</td><td>running tonight</td><td>target ≤ 18,440 s</td><td style="color:#F0A35E">In progress</td></tr>
-<tr><td>Full-droid replay on FUSE</td><td>not yet run</td><td>target ≤ 7,080 s</td><td style="color:#BFC8D9">Next</td></tr>
+<tr><td>Full-droid plain build (V3)</td><td>18,084 s</td><td>target ≤ 18,440 s</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Full-droid eBPF record (V4), 100.00% cacheable</td><td>21,053 s</td><td>V3 plain +16%</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Full-droid replay, cold / warm (V4)</td><td>1,923 / 671 s</td><td>target ≤ 7,080 s</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Source checks answered from Git OIDs</td><td>278,525 / 278,525</td><td>0 bytes read</td><td style="color:#8EC1F0">Pass</td></tr>
 </table>
-<p style="font-size:28px;line-height:1.4;color:#BFC8D9;width:1600px">libbase replay was 261 s before today’s attribute-cache fix for the upper root directory. No build writes reached the source tree.</p>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">18,440 s = native plain build 16,763 s + 10%. 7,080 s = M1 run 6 replay on HDD. Measured 3–4 Nov on VM 101.</p>
-<aside>The import miss (277 s vs a 2-minute goal) is still to be profiled, and cold-cache import timing is open. After V3, the next step is a fresh full-droid record and replay on FUSE, since older records hold the old /home/vgrade/aosp paths.</aside>
+<p style="font-size:26px;line-height:1.4;color:#BFC8D9;width:1660px">0 outputs of replayed actions differ from the record; no build step wrote to the source tree (Soong, Kati, nsjail included).</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">18,440 s = native plain 16,763 s + 10%. 7,080 s = M1 run 6 replay on HDD. Measured 4–6 Nov on VM 101.</p>
+<aside>Fixes found on the way: CRLF checkouts (617 files), rfsd fd limit, and the upper root's zero attr TTL that made every stat a FUSE round trip (libbase replay 261 → 80 s). The cold first import is random Git reads on the HDD pool; re-imports reuse unchanged projects' listings (D9). Next: M4 lazy outputs.</aside>
 </section>
 
 <script>

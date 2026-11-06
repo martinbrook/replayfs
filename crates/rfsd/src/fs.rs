@@ -1,0 +1,1324 @@
+//! The FUSE filesystem (M3): immutable base layer from the index, writable
+//! upper layer in a real directory, content served by passthrough.
+//!
+//! * Base inode `i + 1` is index node `i`. Inodes of entries that exist only
+//!   in the upper layer (or base files renamed elsewhere) are allocated from
+//!   `n + 1` up and kept in memory; the kernel forgets them on unmount.
+//! * Lookup order for `dir/name`: whiteout -> upper entry -> base entry.
+//!   A copied-up base file keeps its base inode number.
+//! * Base entries and attributes are cached by the kernel for a day (the base
+//!   never changes while mounted); upper attributes are not cached. All
+//!   changes come through this mount, so the kernel's own dentry and
+//!   readdir-cache invalidation keeps names coherent.
+//! * Opens reply with `FOPEN_PASSTHROUGH` on a backing file: the CAS blob for
+//!   base files (fetched from Git on first open), the upper file otherwise.
+//!   Without passthrough (no `CAP_SYS_ADMIN`), reads and writes go through
+//!   the daemon.
+//! * `user.rfs.blake3` on a base file returns the BLAKE3 of its content from
+//!   the Git OID bridge, so input checks do not read source content (plan M3).
+//! * Every change (copy-up, create, unlink, rename, ...) is logged with the
+//!   pid and command name of the caller; `strict_ro` refuses them with EROFS.
+//!   That log is the read-only source check of the design (decision 3).
+//!
+//! Directory renames of base directories return EXDEV (as overlayfs without
+//! redirect_dir); tools fall back to copy + delete.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::{self, File, Metadata};
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fuser::{
+    BackingId, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, InitFlags,
+    KernelConfig, LockOwner, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
+    ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
+    WriteFlags,
+};
+
+use crate::blobs::Blobs;
+use crate::index::{Index, Kind};
+
+pub const XATTR_HASH: &str = "user.rfs.blake3";
+const BASE_TTL: Duration = Duration::from_secs(86400);
+const ZERO: Duration = Duration::ZERO;
+
+pub struct Config {
+    /// Upper layer directory.
+    pub upper: PathBuf,
+    /// Whiteout/opaque journal.
+    pub journal: PathBuf,
+    /// JSON lines of every change to the tree.
+    pub changes: PathBuf,
+    /// Owner of base entries.
+    pub uid: u32,
+    pub gid: u32,
+    pub strict_ro: bool,
+    /// Serve reads and writes through the daemon even if the kernel
+    /// supports passthrough (tests; kernels before 6.9 do this anyway).
+    pub no_passthrough: bool,
+}
+
+#[derive(Clone)]
+enum Src {
+    Base(u32),
+    Upper(Metadata),
+}
+
+struct Dyn {
+    by_ino: HashMap<u64, (u64, OsString)>,
+    by_name: HashMap<(u64, OsString), u64>,
+    next_ino: u64,
+    whiteouts: HashSet<PathBuf>,
+    opaque: HashSet<PathBuf>,
+    upper_dirs: HashSet<PathBuf>,
+}
+
+struct Open {
+    file: File,
+    /// A CAS blob of a base file (read-only).
+    base: bool,
+    _backing: Option<Arc<BackingId>>,
+}
+
+struct DirEnt {
+    ino: u64,
+    name: OsString,
+    src: Src,
+}
+
+pub struct RfsFs {
+    idx: Index,
+    blobs: Blobs,
+    cfg: Config,
+    d: RwLock<Dyn>,
+    files: Mutex<HashMap<u64, Open>>,
+    dirs: Mutex<HashMap<u64, Vec<DirEnt>>>,
+    next_fh: AtomicU64,
+    journal: Mutex<File>,
+    changes: Mutex<File>,
+    passthrough: AtomicBool,
+    warned: AtomicBool,
+    backings: Mutex<HashMap<u64, (bool, Weak<BackingId>)>>,
+}
+
+fn err(e: io::Error) -> Errno {
+    Errno::from(e)
+}
+
+fn cstr(p: &Path) -> io::Result<CString> {
+    CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+fn sys_open(p: &Path, flags: i32, mode: u32) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let c = cstr(p)?;
+    let fd = unsafe { libc::open(c.as_ptr(), flags | libc::O_CLOEXEC, mode as libc::c_uint) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn lchown(p: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    std::os::unix::fs::lchown(p, Some(uid), Some(gid))
+}
+
+fn touch_dir(p: &Path) {
+    let _ = fs::File::open(p).and_then(|f| f.set_modified(SystemTime::now()));
+}
+
+fn ftype(ft: fs::FileType) -> FileType {
+    if ft.is_dir() {
+        FileType::Directory
+    } else if ft.is_symlink() {
+        FileType::Symlink
+    } else if ft.is_fifo() {
+        FileType::NamedPipe
+    } else if ft.is_socket() {
+        FileType::Socket
+    } else if ft.is_char_device() {
+        FileType::CharDevice
+    } else if ft.is_block_device() {
+        FileType::BlockDevice
+    } else {
+        FileType::RegularFile
+    }
+}
+
+fn ts(sec: i64, nsec: i64) -> SystemTime {
+    if sec >= 0 {
+        UNIX_EPOCH + Duration::new(sec as u64, nsec as u32)
+    } else {
+        UNIX_EPOCH
+    }
+}
+
+fn comm(pid: u32) -> String {
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+impl RfsFs {
+    pub fn new(idx: Index, blobs: Blobs, cfg: Config) -> io::Result<RfsFs> {
+        fs::create_dir_all(&cfg.upper)?;
+        // The upper root is the checkout's top directory: it belongs to the
+        // checkout's user, as the top of a `repo sync` client does.
+        std::os::unix::fs::lchown(&cfg.upper, Some(cfg.uid), Some(cfg.gid))?;
+        let mut d = Dyn {
+            by_ino: HashMap::new(),
+            by_name: HashMap::new(),
+            next_ino: idx.len() as u64 + 1,
+            whiteouts: HashSet::new(),
+            opaque: HashSet::new(),
+            upper_dirs: HashSet::new(),
+        };
+        // Journal: records of tag byte + path + NUL.
+        if let Ok(j) = fs::read(&cfg.journal) {
+            for rec in j.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+                let p = PathBuf::from(OsStr::from_bytes(&rec[1..]));
+                match rec[0] {
+                    b'W' => {
+                        d.whiteouts.insert(p);
+                    }
+                    b'U' => {
+                        d.whiteouts.remove(&p);
+                    }
+                    b'O' => {
+                        d.opaque.insert(p);
+                    }
+                    b'P' => {
+                        d.opaque.remove(&p);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Which upper directories exist (so lookups in untouched base
+        // directories skip the upper lstat).
+        let mut stack = vec![PathBuf::new()];
+        while let Some(rel) = stack.pop() {
+            for e in fs::read_dir(cfg.upper.join(&rel))?.flatten() {
+                if e.file_type()?.is_dir() {
+                    stack.push(rel.join(e.file_name()));
+                }
+            }
+            d.upper_dirs.insert(rel);
+        }
+        let open_log = |p: &Path| fs::OpenOptions::new().create(true).append(true).open(p);
+        Ok(RfsFs {
+            journal: Mutex::new(open_log(&cfg.journal)?),
+            changes: Mutex::new(open_log(&cfg.changes)?),
+            idx,
+            blobs,
+            cfg,
+            d: RwLock::new(d),
+            files: Mutex::new(HashMap::new()),
+            dirs: Mutex::new(HashMap::new()),
+            next_fh: AtomicU64::new(1),
+            passthrough: AtomicBool::new(false),
+            warned: AtomicBool::new(false),
+            backings: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn base_idx(&self, ino: u64) -> Option<u32> {
+        (ino >= 1 && ino <= self.idx.len() as u64).then(|| (ino - 1) as u32)
+    }
+
+    fn parent_name(&self, d: &Dyn, ino: u64) -> Option<(u64, OsString)> {
+        if let Some(pn) = d.by_ino.get(&ino) {
+            return Some(pn.clone());
+        }
+        let i = self.base_idx(ino)?;
+        if i == 0 {
+            return None;
+        }
+        Some((self.idx.node(i).parent() as u64 + 1, self.idx.name(i).to_owned()))
+    }
+
+    fn path_of(&self, d: &Dyn, ino: u64) -> Option<PathBuf> {
+        if ino == 1 {
+            return Some(PathBuf::new());
+        }
+        if let Some((p, n)) = d.by_ino.get(&ino) {
+            return Some(self.path_of(d, *p)?.join(n));
+        }
+        self.base_idx(ino).map(|i| self.idx.path(i))
+    }
+
+    /// Base node at `path` when its parent directory is not opaque.
+    fn base_at(&self, d: &Dyn, ppath: &Path, parent: u64, name: &OsStr) -> Option<u32> {
+        if d.opaque.contains(ppath) {
+            return None;
+        }
+        let pi = self.base_idx(parent)?;
+        if d.by_ino.contains_key(&parent) {
+            return None;
+        }
+        self.idx.lookup(pi, name)
+    }
+
+    /// Resolve `parent/name` in the merged view.
+    fn resolve(&self, parent: u64, name: &OsStr) -> Result<Option<(u64, Src)>, Errno> {
+        let (found, base) = {
+            let d = self.d.read().unwrap();
+            let ppath = self.path_of(&d, parent).ok_or(Errno::ENOENT)?;
+            let cpath = ppath.join(name);
+            if d.whiteouts.contains(&cpath) {
+                return Ok(None);
+            }
+            let base = self.base_at(&d, &ppath, parent, name);
+            let mut found = None;
+            if d.upper_dirs.contains(&ppath) {
+                match fs::symlink_metadata(self.cfg.upper.join(&cpath)) {
+                    Ok(m) => found = Some(m),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(err(e)),
+                }
+            }
+            if found.is_none() {
+                return Ok(base.map(|b| (b as u64 + 1, Src::Base(b))));
+            }
+            if let Some(&ino) = d.by_name.get(&(parent, name.to_owned())) {
+                return Ok(Some((ino, Src::Upper(found.unwrap()))));
+            }
+            (found.unwrap(), base)
+        };
+        let ino = match base {
+            Some(b) => b as u64 + 1,
+            None => self.alloc(parent, name),
+        };
+        Ok(Some((ino, Src::Upper(found))))
+    }
+
+    fn alloc(&self, parent: u64, name: &OsStr) -> u64 {
+        let mut d = self.d.write().unwrap();
+        if let Some(&i) = d.by_name.get(&(parent, name.to_owned())) {
+            return i;
+        }
+        let ino = d.next_ino;
+        d.next_ino += 1;
+        d.by_ino.insert(ino, (parent, name.to_owned()));
+        d.by_name.insert((parent, name.to_owned()), ino);
+        ino
+    }
+
+    /// A fresh inode for a newly created entry (never a base inode: a base
+    /// entry at that path, if any, is whited out).
+    fn fresh(&self, parent: u64, name: &OsStr) -> u64 {
+        let mut d = self.d.write().unwrap();
+        let ino = d.next_ino;
+        d.next_ino += 1;
+        if let Some(old) = d.by_name.insert((parent, name.to_owned()), ino) {
+            d.by_ino.remove(&old);
+        }
+        d.by_ino.insert(ino, (parent, name.to_owned()));
+        ino
+    }
+
+    fn lookup_ino(&self, ino: u64) -> Result<(PathBuf, Src), Errno> {
+        if ino == 1 {
+            return match fs::symlink_metadata(&self.cfg.upper) {
+                Ok(m) => Ok((PathBuf::new(), Src::Upper(m))),
+                Err(_) => Ok((PathBuf::new(), Src::Base(0))),
+            };
+        }
+        let (pn, path) = {
+            let d = self.d.read().unwrap();
+            (self.parent_name(&d, ino), self.path_of(&d, ino))
+        };
+        let ((parent, name), path) = pn.zip(path).ok_or(Errno::ENOENT)?;
+        match self.resolve(parent, &name)? {
+            Some((i, src)) if i == ino => Ok((path, src)),
+            _ => Err(Errno::ENOENT),
+        }
+    }
+
+    fn base_attr(&self, ino: u64, i: u32) -> FileAttr {
+        let n = self.idx.node(i);
+        let t = UNIX_EPOCH + Duration::from_nanos(self.idx.mtime_ns());
+        let (kind, perm) = match n.kind() {
+            Kind::Dir => (FileType::Directory, 0o755),
+            Kind::Symlink => (FileType::Symlink, 0o777),
+            Kind::File => {
+                let p = if n.exec() { 0o755 } else { 0o644 };
+                (FileType::RegularFile, if n.readonly() { p & 0o555 } else { p })
+            }
+        };
+        FileAttr {
+            ino: INodeNo(ino),
+            size: n.size(),
+            blocks: n.size().div_ceil(512),
+            atime: t,
+            mtime: t,
+            ctime: t,
+            crtime: t,
+            kind,
+            perm,
+            // 1 for directories too: tells find(1) not to use the leaf
+            // optimisation (nlink - 2 = number of subdirectories).
+            nlink: 1,
+            uid: self.cfg.uid,
+            gid: self.cfg.gid,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
+    }
+
+    fn upper_attr(ino: u64, m: &Metadata) -> FileAttr {
+        FileAttr {
+            ino: INodeNo(ino),
+            size: m.size(),
+            blocks: m.blocks(),
+            atime: ts(m.atime(), m.atime_nsec()),
+            mtime: ts(m.mtime(), m.mtime_nsec()),
+            ctime: ts(m.ctime(), m.ctime_nsec()),
+            crtime: ts(m.ctime(), m.ctime_nsec()),
+            kind: ftype(m.file_type()),
+            perm: (m.mode() & 0o7777) as u16,
+            nlink: if m.is_dir() { 1 } else { m.nlink() as u32 },
+            uid: m.uid(),
+            gid: m.gid(),
+            rdev: m.rdev() as u32,
+            blksize: m.blksize() as u32,
+            flags: 0,
+        }
+    }
+
+    fn attr(&self, ino: u64, src: &Src) -> (FileAttr, Duration) {
+        match src {
+            Src::Base(i) => (self.base_attr(ino, *i), BASE_TTL),
+            // Upper directories (the checkout's top is one) are cached like
+            // the base: with default_permissions the kernel re-fetches an
+            // expired directory's attrs on every path walk through it, which
+            // made every check under /rfs/src a GETATTR round trip (V2). A
+            // directory's attrs change only by operations through this
+            // mount, after which the kernel drops them itself (E3). Upper
+            // files stay uncached: passthrough writes change them.
+            Src::Upper(m) if m.is_dir() => (Self::upper_attr(ino, m), BASE_TTL),
+            Src::Upper(m) => (Self::upper_attr(ino, m), ZERO),
+        }
+    }
+
+    fn reply_entry(&self, reply: ReplyEntry, ino: u64, src: &Src) {
+        let (a, ttl) = self.attr(ino, src);
+        reply.entry_with_ttls(&ttl, &BASE_TTL, &a, Generation(0));
+    }
+
+    fn journal(&self, tag: u8, p: &Path) {
+        let mut rec = vec![tag];
+        rec.extend_from_slice(p.as_os_str().as_bytes());
+        rec.push(0);
+        let mut j = self.journal.lock().unwrap();
+        let _ = j.write_all(&rec);
+        let _ = j.sync_data();
+    }
+
+    fn log_change(&self, req: &Request, op: &str, p: &Path) {
+        let line = serde_json::json!({
+            "t": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
+            "op": op,
+            "path": p.to_string_lossy(),
+            "pid": req.pid(),
+            "comm": comm(req.pid()),
+        });
+        let _ = writeln!(self.changes.lock().unwrap(), "{line}");
+    }
+
+    fn check_writable(&self, req: &Request, op: &str, p: &Path) -> Result<(), Errno> {
+        if self.cfg.strict_ro {
+            self.log_change(req, &format!("refused:{op}"), p);
+            return Err(Errno::EROFS);
+        }
+        self.log_change(req, op, p);
+        Ok(())
+    }
+
+    fn whiteout(&self, p: &Path) {
+        if self.d.write().unwrap().whiteouts.insert(p.to_owned()) {
+            self.journal(b'W', p);
+        }
+    }
+
+    fn unwhiteout(&self, p: &Path) -> bool {
+        let had = self.d.write().unwrap().whiteouts.remove(p);
+        if had {
+            self.journal(b'U', p);
+        }
+        had
+    }
+
+    /// Create the upper directories along `rel` (base directory metadata).
+    fn ensure_upper_dir(&self, rel: &Path) -> io::Result<()> {
+        if self.d.read().unwrap().upper_dirs.contains(rel) {
+            return Ok(());
+        }
+        let mut cur = PathBuf::new();
+        for c in rel.iter() {
+            cur.push(c);
+            if self.d.read().unwrap().upper_dirs.contains(&cur) {
+                continue;
+            }
+            let full = self.cfg.upper.join(&cur);
+            match fs::create_dir(&full) {
+                Ok(()) => {
+                    lchown(&full, self.cfg.uid, self.cfg.gid)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            self.d.write().unwrap().upper_dirs.insert(cur.clone());
+        }
+        Ok(())
+    }
+
+    fn copy_up(&self, req: &Request, path: &Path, src: &Src) -> Result<(), Errno> {
+        let Src::Base(i) = src else { return Ok(()) };
+        let n = self.idx.node(*i);
+        self.check_writable(req, "copy_up", path)?;
+        let parent = path.parent().unwrap_or(Path::new(""));
+        self.ensure_upper_dir(parent).map_err(err)?;
+        let dest = self.cfg.upper.join(path);
+        match n.kind() {
+            Kind::Dir => self.ensure_upper_dir(path).map_err(err)?,
+            Kind::Symlink => {
+                std::os::unix::fs::symlink(self.idx.link(*i), &dest).map_err(err)?;
+                lchown(&dest, self.cfg.uid, self.cfg.gid).map_err(err)?;
+            }
+            Kind::File => {
+                let d = self.content(*i).map_err(err)?;
+                self.blobs
+                    .cas()
+                    .materialize(&d, &dest, n.exec(), 0o022, false)
+                    .map_err(err)?;
+                lchown(&dest, self.cfg.uid, self.cfg.gid).map_err(err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// CAS digest of base file `i`'s checked-out content: the Git blob, or
+    /// for files converted by `.gitattributes` the bytes import stored.
+    fn content(&self, i: u32) -> io::Result<rfs_store::Digest> {
+        let n = self.idx.node(i);
+        match self.idx.converted(i) {
+            Some(d) => {
+                let d = rfs_store::Digest(d);
+                if !self.blobs.cas().contains(&d) {
+                    eprintln!(
+                        "rfsd: converted content of {} missing from the CAS; re-import",
+                        self.idx.path(i).display()
+                    );
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                Ok(d)
+            }
+            None => self.blobs.ensure(n.proj(), &n.oid()),
+        }
+    }
+
+    fn new_fh(&self) -> u64 {
+        self.next_fh.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Passthrough backing for inode `ino`. The kernel allows one backing
+    /// file per inode at a time (a second, different one fails the open with
+    /// EIO), so concurrent opens share it: the CAS blob for a base file, the
+    /// upper file opened read-write for an upper one (the kernel applies the
+    /// caller's own open mode). Opening a base file for write while a reader
+    /// still holds its blob backing fails with EIO (copy-up changes the
+    /// backing); builds never do that to sources.
+    fn backing(
+        &self,
+        ino: u64,
+        base: bool,
+        path: &Path,
+        reply_backing: impl FnOnce(&File) -> io::Result<BackingId>,
+    ) -> Option<Arc<BackingId>> {
+        if !self.passthrough.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut cache = self.backings.lock().unwrap();
+        if let Some((b, w)) = cache.get(&ino) {
+            if let (true, Some(id)) = (*b == base, w.upgrade()) {
+                return Some(id);
+            }
+        }
+        let file = if base {
+            File::open(path)
+        } else {
+            sys_open(path, libc::O_RDWR, 0).or_else(|_| sys_open(path, libc::O_RDONLY, 0))
+        };
+        match file.and_then(|f| reply_backing(&f)) {
+            Ok(id) => {
+                let id = Arc::new(id);
+                cache.insert(ino, (base, Arc::downgrade(&id)));
+                Some(id)
+            }
+            Err(e) => {
+                if !self.warned.swap(true, Ordering::Relaxed) {
+                    eprintln!("rfsd: passthrough unavailable ({e}); serving reads through the daemon");
+                }
+                None
+            }
+        }
+    }
+
+    fn listing(&self, ino: u64) -> Result<Vec<DirEnt>, Errno> {
+        let (path, src) = self.lookup_ino(ino)?;
+        let mut names: BTreeMap<OsString, (Option<u32>, Option<Metadata>)> = BTreeMap::new();
+        let upper_dir = {
+            let d = self.d.read().unwrap();
+            if let Some(bi) = self
+                .base_idx(ino)
+                .filter(|_| !d.opaque.contains(&path) && !d.by_ino.contains_key(&ino))
+            {
+                if self.idx.node(bi).kind() == Kind::Dir {
+                    for c in self.idx.children(bi) {
+                        let name = self.idx.name(c);
+                        if !d.whiteouts.contains(&path.join(name)) {
+                            names.insert(name.to_owned(), (Some(c), None));
+                        }
+                    }
+                }
+            }
+            d.upper_dirs.contains(&path)
+        };
+        if let Src::Upper(m) = &src {
+            if !m.is_dir() {
+                return Err(Errno::ENOTDIR);
+            }
+        }
+        if upper_dir {
+            for e in fs::read_dir(self.cfg.upper.join(&path)).map_err(err)?.flatten() {
+                let m = e.metadata().map_err(err)?;
+                names.entry(e.file_name()).or_insert((None, None)).1 = Some(m);
+            }
+        }
+        let mut out = Vec::with_capacity(names.len());
+        for (name, (base, up)) in names {
+            let (ino, src) = match (base, up) {
+                (Some(b), None) => (b as u64 + 1, Src::Base(b)),
+                (b, Some(m)) => {
+                    let known = self.d.read().unwrap().by_name.get(&(ino, name.clone())).copied();
+                    let i = known
+                        .or(b.map(|b| b as u64 + 1))
+                        .unwrap_or_else(|| self.alloc(ino, &name));
+                    (i, Src::Upper(m))
+                }
+                (None, None) => continue,
+            };
+            out.push(DirEnt { ino, name, src });
+        }
+        Ok(out)
+    }
+
+    fn kind_of(src: &Src, idx: &Index) -> FileType {
+        match src {
+            Src::Base(i) => match idx.node(*i).kind() {
+                Kind::Dir => FileType::Directory,
+                Kind::Symlink => FileType::Symlink,
+                Kind::File => FileType::RegularFile,
+            },
+            Src::Upper(m) => ftype(m.file_type()),
+        }
+    }
+
+    fn is_dir(&self, src: &Src) -> bool {
+        Self::kind_of(src, &self.idx) == FileType::Directory
+    }
+
+    fn child_path(&self, parent: u64, name: &OsStr) -> Result<PathBuf, Errno> {
+        let d = self.d.read().unwrap();
+        Ok(self.path_of(&d, parent).ok_or(Errno::ENOENT)?.join(name))
+    }
+
+    fn base_exists(&self, parent: u64, name: &OsStr) -> bool {
+        let d = self.d.read().unwrap();
+        let Some(ppath) = self.path_of(&d, parent) else {
+            return false;
+        };
+        self.base_at(&d, &ppath, parent, name).is_some()
+    }
+
+    fn forget_name(&self, parent: u64, name: &OsStr) {
+        let mut d = self.d.write().unwrap();
+        if let Some(ino) = d.by_name.remove(&(parent, name.to_owned())) {
+            d.by_ino.remove(&ino);
+        }
+    }
+
+    fn do_unlink(&self, req: &Request, parent: u64, name: &OsStr, dir: bool) -> Result<(), Errno> {
+        let cpath = self.child_path(parent, name)?;
+        let (ino, src) = self.resolve(parent, name)?.ok_or(Errno::ENOENT)?;
+        match (dir, self.is_dir(&src)) {
+            (false, true) => return Err(Errno::EISDIR),
+            (true, false) => return Err(Errno::ENOTDIR),
+            _ => {}
+        }
+        if dir && !self.listing(ino)?.is_empty() {
+            return Err(Errno::from_i32(libc::ENOTEMPTY));
+        }
+        self.check_writable(req, if dir { "rmdir" } else { "unlink" }, &cpath)?;
+        if let Src::Upper(_) = src {
+            let up = self.cfg.upper.join(&cpath);
+            if dir {
+                fs::remove_dir(&up).map_err(err)?;
+                let mut d = self.d.write().unwrap();
+                d.upper_dirs.remove(&cpath);
+                if d.opaque.remove(&cpath) {
+                    drop(d);
+                    self.journal(b'P', &cpath);
+                }
+            } else {
+                fs::remove_file(&up).map_err(err)?;
+            }
+        }
+        if self.base_exists(parent, name) {
+            self.whiteout(&cpath);
+        }
+        let ppath = cpath.parent().unwrap_or(Path::new("")).to_owned();
+        self.ensure_upper_dir(&ppath).map_err(err)?;
+        touch_dir(&self.cfg.upper.join(&ppath));
+        self.forget_name(parent, name);
+        Ok(())
+    }
+
+    /// Common tail of create/mkdir/symlink: whiteout bookkeeping, inode.
+    fn created(&self, parent: u64, name: &OsStr, cpath: &Path, is_dir: bool) -> u64 {
+        let base_there = self.base_exists(parent, name);
+        if self.unwhiteout(cpath) && is_dir && base_there {
+            self.d.write().unwrap().opaque.insert(cpath.to_owned());
+            self.journal(b'O', cpath);
+        }
+        if is_dir {
+            self.d.write().unwrap().upper_dirs.insert(cpath.to_owned());
+        }
+        self.fresh(parent, name)
+    }
+
+    fn prepare_create(&self, req: &Request, op: &str, parent: u64, name: &OsStr) -> Result<PathBuf, Errno> {
+        let cpath = self.child_path(parent, name)?;
+        if self.resolve(parent, name)?.is_some() {
+            return Err(Errno::EEXIST);
+        }
+        self.check_writable(req, op, &cpath)?;
+        let ppath = cpath.parent().unwrap_or(Path::new("")).to_owned();
+        self.ensure_upper_dir(&ppath).map_err(err)?;
+        Ok(cpath)
+    }
+}
+
+fn time_spec(t: Option<TimeOrNow>) -> libc::timespec {
+    match t {
+        None => libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        Some(TimeOrNow::Now) => libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_NOW,
+        },
+        Some(TimeOrNow::SpecificTime(t)) => {
+            let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+            libc::timespec {
+                tv_sec: d.as_secs() as libc::time_t,
+                tv_nsec: d.subsec_nanos() as libc::c_long,
+            }
+        }
+    }
+}
+
+impl Filesystem for RfsFs {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        if self.cfg.no_passthrough {
+            eprintln!("rfsd: passthrough disabled");
+        } else if config.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_ok() && config.set_max_stack_depth(2).is_ok()
+        {
+            self.passthrough.store(true, Ordering::Relaxed);
+        } else {
+            eprintln!("rfsd: kernel has no FUSE passthrough");
+        }
+        for f in [
+            InitFlags::FUSE_DO_READDIRPLUS,
+            InitFlags::FUSE_READDIRPLUS_AUTO,
+            InitFlags::FUSE_CACHE_SYMLINKS,
+            InitFlags::FUSE_PARALLEL_DIROPS,
+            InitFlags::FUSE_ATOMIC_O_TRUNC,
+        ] {
+            let _ = config.add_capabilities(f);
+        }
+        let _ = config.set_max_readahead(1 << 20);
+        Ok(())
+    }
+
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        match self.resolve(parent.0, name) {
+            Ok(Some((ino, src))) => self.reply_entry(reply, ino, &src),
+            // Negative entry, cached like base entries: any create of this
+            // name goes through this mount, which replaces the dentry.
+            Ok(None) => {
+                let mut a = self.base_attr(1, 0);
+                a.ino = INodeNo(0);
+                reply.entry_with_ttls(&ZERO, &BASE_TTL, &a, Generation(0));
+            }
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        if let Some(fh) = fh {
+            if let Some(o) = self.files.lock().unwrap().get(&fh.0) {
+                // Open upper files: the fd is the truth (also after unlink).
+                if let (false, Ok(m)) = (o.base, o.file.metadata()) {
+                    let (a, _) = self.attr(ino.0, &Src::Upper(m));
+                    return reply.attr(&ZERO, &a);
+                }
+            }
+        }
+        match self.lookup_ino(ino.0) {
+            Ok((_, src)) => {
+                let (a, ttl) = self.attr(ino.0, &src);
+                reply.attr(&ttl, &a)
+            }
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn setattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        fh: Option<FileHandle>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<fuser::BsdFileFlags>,
+        reply: ReplyAttr,
+    ) {
+        let r = (|| -> Result<(FileAttr, Duration), Errno> {
+            let (path, src) = self.lookup_ino(ino.0)?;
+            if mode.is_none() && uid.is_none() && gid.is_none() && size.is_none() && atime.is_none() && mtime.is_none()
+            {
+                return Ok(self.attr(ino.0, &src));
+            }
+            self.copy_up(req, &path, &src)?;
+            if let Src::Upper(_) = src {
+                self.check_writable(req, "setattr", &path)?;
+            }
+            let up = self.cfg.upper.join(&path);
+            if let Some(m) = mode {
+                fs::set_permissions(&up, std::os::unix::fs::PermissionsExt::from_mode(m & 0o7777)).map_err(err)?;
+            }
+            if uid.is_some() || gid.is_some() {
+                std::os::unix::fs::lchown(&up, uid, gid).map_err(err)?;
+            }
+            if let Some(sz) = size {
+                let via_fh = fh.and_then(|fh| self.files.lock().unwrap().get(&fh.0).map(|o| o.file.set_len(sz)));
+                match via_fh {
+                    Some(r) => r.map_err(err)?,
+                    None => sys_open(&up, libc::O_WRONLY, 0)
+                        .and_then(|f| f.set_len(sz))
+                        .map_err(err)?,
+                }
+            }
+            if atime.is_some() || mtime.is_some() {
+                let t = [time_spec(atime), time_spec(mtime)];
+                let c = cstr(&up).map_err(err)?;
+                if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), t.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                    return Err(err(io::Error::last_os_error()));
+                }
+            }
+            let m = fs::symlink_metadata(&up).map_err(err)?;
+            Ok(self.attr(ino.0, &Src::Upper(m)))
+        })();
+        match r {
+            Ok((a, ttl)) => reply.attr(&ttl, &a),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        match self.lookup_ino(ino.0) {
+            Ok((_, Src::Base(i))) if self.idx.node(i).kind() == Kind::Symlink => {
+                reply.data(self.idx.link(i).as_bytes())
+            }
+            Ok((p, Src::Upper(m))) if m.file_type().is_symlink() => match fs::read_link(self.cfg.upper.join(p)) {
+                Ok(t) => reply.data(t.as_os_str().as_bytes()),
+                Err(e) => reply.error(err(e)),
+            },
+            Ok(_) => reply.error(Errno::EINVAL),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn mknod(&self, _req: &Request, _p: INodeNo, _n: &OsStr, _m: u32, _u: u32, _r: u32, reply: ReplyEntry) {
+        reply.error(Errno::EPERM);
+    }
+
+    fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, umask: u32, reply: ReplyEntry) {
+        let r = (|| -> Result<(u64, Src), Errno> {
+            let cpath = self.prepare_create(req, "mkdir", parent.0, name)?;
+            let up = self.cfg.upper.join(&cpath);
+            fs::create_dir(&up).map_err(err)?;
+            fs::set_permissions(
+                &up,
+                std::os::unix::fs::PermissionsExt::from_mode(mode & !umask & 0o7777),
+            )
+            .map_err(err)?;
+            lchown(&up, req.uid(), req.gid()).map_err(err)?;
+            let ino = self.created(parent.0, name, &cpath, true);
+            Ok((ino, Src::Upper(fs::symlink_metadata(&up).map_err(err)?)))
+        })();
+        match r {
+            Ok((ino, src)) => self.reply_entry(reply, ino, &src),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        match self.do_unlink(req, parent.0, name, false) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        match self.do_unlink(req, parent.0, name, true) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn symlink(&self, req: &Request, parent: INodeNo, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
+        let r = (|| -> Result<(u64, Src), Errno> {
+            let cpath = self.prepare_create(req, "symlink", parent.0, link_name)?;
+            let up = self.cfg.upper.join(&cpath);
+            std::os::unix::fs::symlink(target, &up).map_err(err)?;
+            lchown(&up, req.uid(), req.gid()).map_err(err)?;
+            let ino = self.created(parent.0, link_name, &cpath, false);
+            Ok((ino, Src::Upper(fs::symlink_metadata(&up).map_err(err)?)))
+        })();
+        match r {
+            Ok((ino, src)) => self.reply_entry(reply, ino, &src),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn rename(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        flags: RenameFlags,
+        reply: ReplyEmpty,
+    ) {
+        let r = (|| -> Result<(), Errno> {
+            if flags.contains(RenameFlags::RENAME_EXCHANGE) || flags.contains(RenameFlags::RENAME_WHITEOUT) {
+                return Err(Errno::EINVAL);
+            }
+            let spath = self.child_path(parent.0, name)?;
+            let dpath = self.child_path(newparent.0, newname)?;
+            let (sino, ssrc) = self.resolve(parent.0, name)?.ok_or(Errno::ENOENT)?;
+            let dst = self.resolve(newparent.0, newname)?;
+            if spath == dpath {
+                return Ok(());
+            }
+            if let Some((dino, dsrc)) = &dst {
+                if flags.contains(RenameFlags::RENAME_NOREPLACE) {
+                    return Err(Errno::EEXIST);
+                }
+                match (self.is_dir(&ssrc), self.is_dir(dsrc)) {
+                    (false, true) => return Err(Errno::EISDIR),
+                    (true, false) => return Err(Errno::ENOTDIR),
+                    (true, true) => {
+                        if !self.listing(*dino)?.is_empty() {
+                            return Err(Errno::from_i32(libc::ENOTEMPTY));
+                        }
+                        if self.base_exists(newparent.0, newname) {
+                            return Err(Errno::EXDEV);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let sbase = self.base_exists(parent.0, name);
+            if self.is_dir(&ssrc) && sbase {
+                return Err(Errno::EXDEV);
+            }
+            self.check_writable(req, "rename", &spath)?;
+            self.copy_up(req, &spath, &ssrc)?;
+            let dparent = dpath.parent().unwrap_or(Path::new("")).to_owned();
+            self.ensure_upper_dir(&dparent).map_err(err)?;
+            fs::rename(self.cfg.upper.join(&spath), self.cfg.upper.join(&dpath)).map_err(err)?;
+            if sbase {
+                self.whiteout(&spath);
+            }
+            self.unwhiteout(&dpath);
+            {
+                let mut d = self.d.write().unwrap();
+                if self.is_dir(&ssrc) {
+                    let moved: Vec<PathBuf> = d.upper_dirs.iter().filter(|p| p.starts_with(&spath)).cloned().collect();
+                    for p in moved {
+                        d.upper_dirs.remove(&p);
+                        d.upper_dirs.insert(dpath.join(p.strip_prefix(&spath).unwrap()));
+                    }
+                }
+                d.by_name.remove(&(parent.0, name.to_owned()));
+                if let Some((dino, _)) = dst {
+                    d.by_ino.remove(&dino);
+                }
+                d.by_name.insert((newparent.0, newname.to_owned()), sino);
+                d.by_ino.insert(sino, (newparent.0, newname.to_owned()));
+            }
+            touch_dir(&self.cfg.upper.join(spath.parent().unwrap_or(Path::new(""))));
+            Ok(())
+        })();
+        match r {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn link(&self, _req: &Request, _ino: INodeNo, _np: INodeNo, _nn: &OsStr, reply: ReplyEntry) {
+        reply.error(Errno::EPERM);
+    }
+
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        let f = flags.0;
+        let write = f & libc::O_ACCMODE != libc::O_RDONLY || f & libc::O_TRUNC != 0;
+        let r = (|| -> Result<(File, bool, PathBuf), Errno> {
+            let (path, src) = self.lookup_ino(ino.0)?;
+            let up = self.cfg.upper.join(&path);
+            if write {
+                self.copy_up(req, &path, &src)?;
+                if let Src::Upper(_) = src {
+                    self.check_writable(req, "open_write", &path)?;
+                }
+                let keep = f & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY);
+                return Ok((sys_open(&up, keep, 0).map_err(err)?, false, up));
+            }
+            match src {
+                Src::Upper(_) => {
+                    let keep = f & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY | libc::O_TRUNC);
+                    Ok((sys_open(&up, keep, 0).map_err(err)?, false, up))
+                }
+                Src::Base(i) => {
+                    let n = self.idx.node(i);
+                    if n.kind() != Kind::File {
+                        return Err(Errno::EISDIR);
+                    }
+                    let d = self.content(i).map_err(err)?;
+                    let blob = self.blobs.cas().path(&d);
+                    Ok((File::open(&blob).map_err(err)?, true, blob))
+                }
+            }
+        })();
+        match r {
+            Ok((file, base, bpath)) => {
+                let fh = self.new_fh();
+                let b = self.backing(ino.0, base, &bpath, |f| reply.open_backing(f));
+                let flags = if base && b.is_none() {
+                    FopenFlags::FOPEN_KEEP_CACHE
+                } else {
+                    FopenFlags::empty()
+                };
+                self.files.lock().unwrap().insert(
+                    fh,
+                    Open {
+                        file,
+                        base,
+                        _backing: b.clone(),
+                    },
+                );
+                match b {
+                    Some(id) => reply.opened_passthrough(FileHandle(fh), flags, &id),
+                    None => reply.opened(FileHandle(fh), flags),
+                }
+            }
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn read(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        let files = self.files.lock().unwrap();
+        let Some(o) = files.get(&fh.0) else {
+            return reply.error(Errno::EBADF);
+        };
+        let mut buf = vec![0u8; size as usize];
+        let mut n = 0;
+        while n < buf.len() {
+            match o.file.read_at(&mut buf[n..], offset + n as u64) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) => return reply.error(err(e)),
+            }
+        }
+        reply.data(&buf[..n]);
+    }
+
+    fn write(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        _wf: WriteFlags,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        let files = self.files.lock().unwrap();
+        let Some(o) = files.get(&fh.0) else {
+            return reply.error(Errno::EBADF);
+        };
+        match o.file.write_all_at(data, offset) {
+            Ok(()) => reply.written(data.len() as u32),
+            Err(e) => reply.error(err(e)),
+        }
+    }
+
+    fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lock: LockOwner, reply: ReplyEmpty) {
+        reply.ok();
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.files.lock().unwrap().remove(&fh.0);
+        reply.ok();
+    }
+
+    fn fsync(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
+        let files = self.files.lock().unwrap();
+        let r = match files.get(&fh.0) {
+            Some(o) if datasync => o.file.sync_data(),
+            Some(o) => o.file.sync_all(),
+            None => Ok(()),
+        };
+        match r {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(err(e)),
+        }
+    }
+
+    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        match self.listing(ino.0) {
+            Ok(l) => {
+                let fh = self.new_fh();
+                self.dirs.lock().unwrap().insert(fh, l);
+                reply.opened(
+                    FileHandle(fh),
+                    FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE,
+                );
+            }
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn readdir(&self, _req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
+        let dirs = self.dirs.lock().unwrap();
+        let Some(l) = dirs.get(&fh.0) else {
+            return reply.error(Errno::EBADF);
+        };
+        let parent = {
+            let d = self.d.read().unwrap();
+            self.parent_name(&d, ino.0).map(|p| p.0).unwrap_or(1)
+        };
+        let mut i = offset as usize;
+        while i < l.len() + 2 {
+            let full = match i {
+                0 => reply.add(ino, 1, FileType::Directory, "."),
+                1 => reply.add(INodeNo(parent), 2, FileType::Directory, ".."),
+                _ => {
+                    let e = &l[i - 2];
+                    reply.add(INodeNo(e.ino), i as u64 + 1, Self::kind_of(&e.src, &self.idx), &e.name)
+                }
+            };
+            if full {
+                break;
+            }
+            i += 1;
+        }
+        reply.ok();
+    }
+
+    fn readdirplus(&self, _req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
+        let dirs = self.dirs.lock().unwrap();
+        let Some(l) = dirs.get(&fh.0) else {
+            return reply.error(Errno::EBADF);
+        };
+        let mut i = offset as usize;
+        // "." and ".." carry no attributes worth caching; the kernel skips
+        // lookup accounting for them.
+        while i < l.len() + 2 {
+            let full = if i < 2 {
+                let (a, _) = self.attr(ino.0, &Src::Base(0));
+                let mut a = a;
+                a.ino = ino;
+                reply.add(
+                    ino,
+                    i as u64 + 1,
+                    if i == 0 { "." } else { ".." },
+                    &ZERO,
+                    &a,
+                    Generation(0),
+                )
+            } else {
+                let e = &l[i - 2];
+                let (a, ttl) = self.attr(e.ino, &e.src);
+                reply.add(INodeNo(e.ino), i as u64 + 1, &e.name, &ttl, &a, Generation(0))
+            };
+            if full {
+                break;
+            }
+            i += 1;
+        }
+        reply.ok();
+    }
+
+    fn releasedir(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _flags: OpenFlags, reply: ReplyEmpty) {
+        self.dirs.lock().unwrap().remove(&fh.0);
+        reply.ok();
+    }
+
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        let c = match cstr(&self.cfg.upper) {
+            Ok(c) => c,
+            Err(e) => return reply.error(err(e)),
+        };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+            return reply.error(err(io::Error::last_os_error()));
+        }
+        reply.statfs(
+            s.f_blocks,
+            s.f_bfree,
+            s.f_bavail,
+            s.f_files.max(self.idx.len() as u64),
+            s.f_ffree,
+            s.f_bsize as u32,
+            255,
+            s.f_frsize as u32,
+        );
+    }
+
+    fn setxattr(&self, _req: &Request, _ino: INodeNo, _n: &OsStr, _v: &[u8], _f: i32, _p: u32, reply: ReplyEmpty) {
+        reply.error(Errno::from_i32(libc::ENOTSUP));
+    }
+
+    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        if name != XATTR_HASH {
+            return reply.error(Errno::from_i32(libc::ENODATA));
+        }
+        let r = match self.lookup_ino(ino.0) {
+            Ok((_, Src::Base(i))) if self.idx.node(i).kind() == Kind::File => {
+                let n = self.idx.node(i);
+                match self.idx.converted(i) {
+                    Some(d) => Ok(rfs_store::Digest(d)),
+                    None => self.blobs.hash(n.proj(), &n.oid()).map_err(err),
+                }
+            }
+            Ok(_) => Err(Errno::from_i32(libc::ENODATA)),
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(_) if size == 0 => reply.size(32),
+            Ok(_) if size < 32 => reply.error(Errno::from_i32(libc::ERANGE)),
+            Ok(d) => reply.data(&d.0),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn listxattr(&self, _req: &Request, _ino: INodeNo, size: u32, reply: ReplyXattr) {
+        // The hash attribute is deliberately not listed, so `cp -a` and
+        // tar don't copy it onto files outside replayfs.
+        if size == 0 {
+            reply.size(0)
+        } else {
+            reply.data(&[])
+        }
+    }
+
+    fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(Errno::from_i32(libc::ENODATA));
+    }
+
+    fn create(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        reply: ReplyCreate,
+    ) {
+        let r = (|| -> Result<(u64, File, Metadata, PathBuf), Errno> {
+            let cpath = self.prepare_create(req, "create", parent.0, name)?;
+            let up = self.cfg.upper.join(&cpath);
+            let file = sys_open(&up, (flags & !libc::O_NOCTTY) | libc::O_CREAT, mode & !umask & 0o7777).map_err(err)?;
+            lchown(&up, req.uid(), req.gid()).map_err(err)?;
+            let ino = self.created(parent.0, name, &cpath, false);
+            let m = file.metadata().map_err(err)?;
+            Ok((ino, file, m, up))
+        })();
+        match r {
+            Ok((ino, file, m, up)) => {
+                let fh = self.new_fh();
+                let b = self.backing(ino, false, &up, |f| reply.open_backing(f));
+                self.files.lock().unwrap().insert(
+                    fh,
+                    Open {
+                        file,
+                        base: false,
+                        _backing: b.clone(),
+                    },
+                );
+                let a = Self::upper_attr(ino, &m);
+                match b {
+                    Some(id) => {
+                        reply.created_passthrough(&ZERO, &a, Generation(0), FileHandle(fh), FopenFlags::empty(), &id)
+                    }
+                    None => reply.created(&ZERO, &a, Generation(0), FileHandle(fh), FopenFlags::empty()),
+                }
+            }
+            Err(e) => reply.error(e),
+        }
+    }
+}

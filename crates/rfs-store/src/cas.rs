@@ -95,6 +95,41 @@ impl Cas {
         Ok(d)
     }
 
+    /// Stream exactly `len` bytes from `r` into the store (M3: blobs from
+    /// `git cat-file`), hashing the bytes written.
+    pub fn put_reader(&self, r: &mut impl Read, len: u64) -> io::Result<Digest> {
+        fs::create_dir_all(&self.root)?;
+        let tmp = tmp_name(&self.root);
+        let res = (|| {
+            let mut out = io::BufWriter::with_capacity(256 * 1024, fs::File::create(&tmp)?);
+            let mut h = blake3::Hasher::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut left = len;
+            while left > 0 {
+                let want = left.min(buf.len() as u64) as usize;
+                let n = r.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                h.update(&buf[..n]);
+                out.write_all(&buf[..n])?;
+                left -= n as u64;
+            }
+            out.flush()?;
+            Ok(Digest(*h.finalize().as_bytes()))
+        })();
+        match res {
+            Ok(d) => {
+                self.commit(&tmp, &d)?;
+                Ok(d)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+
     pub fn read(&self, d: &Digest) -> io::Result<Vec<u8>> {
         fs::read(self.path(d))
     }

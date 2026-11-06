@@ -38,6 +38,9 @@ pub struct Counters {
     pub lookup_ns: u64,
     /// Entries written by `seed`.
     pub seeded: u64,
+    /// Misses answered by rfsd's `user.rfs.blake3` (M3: base files of a
+    /// virtual checkout, from their Git OID) instead of reading content.
+    pub oid: u64,
 }
 
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -46,6 +49,7 @@ static HASHED_BYTES: AtomicU64 = AtomicU64::new(0);
 static HASH_NS: AtomicU64 = AtomicU64::new(0);
 static LOOKUP_NS: AtomicU64 = AtomicU64::new(0);
 static SEEDED: AtomicU64 = AtomicU64::new(0);
+static OID: AtomicU64 = AtomicU64::new(0);
 
 pub fn counters() -> Counters {
     Counters {
@@ -55,6 +59,7 @@ pub fn counters() -> Counters {
         hash_ns: HASH_NS.load(Ordering::Relaxed),
         lookup_ns: LOOKUP_NS.load(Ordering::Relaxed),
         seeded: SEEDED.load(Ordering::Relaxed),
+        oid: OID.load(Ordering::Relaxed),
     }
 }
 
@@ -68,6 +73,7 @@ impl std::ops::Sub for Counters {
             hash_ns: self.hash_ns - o.hash_ns,
             lookup_ns: self.lookup_ns - o.lookup_ns,
             seeded: self.seeded - o.seeded,
+            oid: self.oid - o.oid,
         }
     }
 }
@@ -218,9 +224,18 @@ impl HashCache {
         }
         LOOKUP_NS.fetch_add(ns(t), Ordering::Relaxed);
         let t = Instant::now();
-        let d = Digest::of_file(path)?;
+        let d = match rfsd_hash(path) {
+            Some(d) => {
+                OID.fetch_add(1, Ordering::Relaxed);
+                d
+            }
+            None => {
+                let d = Digest::of_file(path)?;
+                HASHED_BYTES.fetch_add(before.size(), Ordering::Relaxed);
+                d
+            }
+        };
         HASH_NS.fetch_add(ns(t), Ordering::Relaxed);
-        HASHED_BYTES.fetch_add(before.size(), Ordering::Relaxed);
         MISSES.fetch_add(1, Ordering::Relaxed);
         if self.dir.is_some() {
             // Only cache if nothing changed while hashing and the file is not
@@ -254,6 +269,27 @@ impl HashCache {
         SEEDED.fetch_add(1, Ordering::Relaxed);
         Some(ctime_of(&m))
     }
+}
+
+const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+
+/// M3: the content hash of a base file of an rfsd checkout, answered by the
+/// daemon from the file's Git OID (`user.rfs.blake3`), without reading the
+/// content. Only trusted on a FUSE filesystem, so a stray xattr on a real
+/// file can't stand in for its content. `None`: read the content instead.
+///
+/// Replay-divergence risk: rfsd computes the value from the bytes Git holds
+/// for that OID, the same bytes it serves on open (design E1).
+fn rfsd_hash(path: &Path) -> Option<Digest> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut sf) } != 0 || sf.f_type as i64 != FUSE_SUPER_MAGIC {
+        return None;
+    }
+    let mut v = [0u8; 32];
+    let n = unsafe { libc::getxattr(c.as_ptr(), c"user.rfs.blake3".as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+    (n == 32).then_some(Digest(v))
 }
 
 /// Block until the kernel's timestamp clock has moved past `ctime`, so that
