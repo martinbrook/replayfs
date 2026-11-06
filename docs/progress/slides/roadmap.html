@@ -16,10 +16,10 @@
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">eBPF tracer</h3>
 <p style="font-size:24px;line-height:1.35;color:#4A5568">0 replayed output diffs on full droid. Record +21% vs plain (target &lt;10%; accepted, revisit in M7).</p>
 </div>
-<div style="display:flex;flex-direction:column;gap:12px;background:#F0A35E;padding:32px;border:2px solid #C4651C;border-radius:16px">
-<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#14213D">M3 · IN PROGRESS</p>
+<div style="display:flex;flex-direction:column;gap:12px;background:#FFFFFF;padding:32px;border:2px solid #2F6FB0;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#2F6FB0">M3 · DONE 6 Nov</p>
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">FUSE virtual checkout</h3>
-<p style="font-size:24px;line-height:1.35;color:#14213D">libbase build and replay pass on FUSE. Full-droid build on FUSE running tonight.</p>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">Full droid on FUSE: plain build +7.8%, replay 1,923 s cold, hit outputs identical, no source writes.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M4 · PLANNED</p>
@@ -42,6 +42,6 @@
 <p style="font-size:24px;line-height:1.35;color:#4A5568">Includes the eBPF record overhead revisit (D5).</p>
 </div>
 </div>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6577">Solid = done · orange = in progress · dashed = planned. Numbers measured on the build VM; targets from replayfs-plan.md.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6577">Solid = done · dashed = planned. Numbers measured on the build VM; targets from replayfs-plan.md.</p>
 <aside>M0 and M1 used the ptrace tracer on the real filesystem. M2 swapped in eBPF with the same correctness bar. Between M2 and M3 we spent a few days on replay speed (next slide).</aside>
 </section>
