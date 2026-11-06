@@ -257,7 +257,10 @@ $PYLOG hash "$TOP" "$S/outputs.list" > "$S/record.sha"
 if [ ! -s "$K.list" ]; then echo "== keep no-input outputs made by the record build"; keep_noinput; fi
 disk "$WORK"
 else
-  [ -s "$K.list" ] && [ -f "$K.tar" ] || die "RECORD=0 needs $K.list and $K.tar from the first run"
+  # An empty steps/keep.list (libbase: no no-input outputs) leaves no keep.tar.
+  if [ ! -f "$S/keep.list" ] || [ -s "$S/keep.list" ]; then
+    [ -s "$K.list" ] && [ -f "$K.tar" ] || die "RECORD=0 needs $K.list and $K.tar from the first run"
+  fi
   PCT=$(head -1 "$WORK/coverage.md" | sed -E 's/^# Coverage: ([0-9.]+)%.*/\1/')
   echo "== 1. skipped (RECORD=0): replaying against $RFS_STORE, results in $R"
 fi
