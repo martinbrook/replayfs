@@ -1,6 +1,8 @@
 # M4: lazy outputs, design and validation
 
-Status (2026-11-06): design proposed, nothing built yet. Milestone tag:
+Status (2026-11-06): design proposed; L1-L6 built, W1 passes in the cloud
+(`sudo tests/m4/w1-test.sh`, also with `RFSD_ARGS=--no-passthrough`); VM runs
+not started. Milestone tag:
 **M4**. The P4 resume test (SourceFS comparison) is folded in.
 
 Exit criteria (plan section 4): a full-replay AOSP build materializes only the
@@ -28,7 +30,7 @@ copied unless something writes to the file.
 | L2 | Lazy file = sparse placeholder + xattr | In the upper dir: a regular file, `ftruncate`d to the blob size (no blocks), real mode and mtime, xattr `trusted.rfs.blob` = BLAKE3. Survives an rfsd restart and keeps `stat` right with no extra state; `du` of the upper dir is the real disk use. |
 | L3 | Link protocol through the mount | rfs-exec: `open(tmp, O_CREAT\|O_EXCL)`, `fsetxattr(fd, "user.rfs.link", digest)`, `fchmod`, `rename(tmp, dest)`. rfsd accepts the link only on an empty file whose blob is in the CAS. Every step goes through FUSE, so the kernel's caches stay coherent by construction (no out-of-band notify). About 5 requests per output; a batched socket request is the fallback if the profile says so. Without rfsd (real `out/`), rfs-exec materializes as today. |
 | L4 | Input checks of lazy files from the xattr | `user.rfs.blake3` on a lazy file returns its digest, like a source file's OID answer. No hashing and no hash-cache seeding for lazy outputs (D7 seeding stays for real files). |
-| L5 | Any write makes it real | `open` with write access or `O_TRUNC`, `truncate`, and `fallocate` convert the file before rfsd replies: `O_TRUNC` -> empty real file, otherwise copy-up (reflink from the CAS when on the same XFS, else copy), then the xattr is dropped. `chmod`, `utimens`, `rename`, `link`, `unlink` keep it lazy. |
+| L5 | Any write makes it real | `open` with write access or `O_TRUNC`, `truncate`, and `fallocate` convert the file before rfsd replies: `O_TRUNC` -> empty real file, otherwise copy-up (reflink from the CAS when on the same XFS, else copy), then the xattr is dropped. `chmod`, `utimens`, `rename`, `link`, `unlink` keep it lazy. `touch(1)` opens for write first, so it realizes the file (one copy, correct). |
 | L6 | Depfiles stay byte-copied | Ninja reads each depfile serially, then deletes it; the PR #9 fix (copy it so it is in page cache) stays. |
 
 What the M4 run measures (exit criterion): the upper layer (the `out/` working
@@ -88,6 +90,13 @@ libbase scale (full droid would need a fresh 6 h record and stays in M7).
   every write path of F2 makes the file real and the next check sees the new
   content; `chmod`/`touch`/rename/hard link keep it lazy; FIFO and hard links
   work; lazy files survive a remount.
+  As built: rfsd `--out-store <store>` names the action store whose CAS
+  holds the blobs; rfs-exec links lazily only with `RFS_LAZY=1` and when the
+  output's directory is on FUSE, and checks the size after the rename. A
+  file is realized in `<upper>/.rfs-work` (hidden) and renamed over the
+  placeholder, or filled in place when it has hard links. First W1 numbers
+  (M0 project): 9/13 outputs of a clean rebuild lazy (the other 4 are
+  depfiles), 18 `out/` checks answered by rfsd, 0 bytes hashed.
 - **W2 (VM):** libbase closure, plain + record + lazy replay on rfsd with
   `out/` in rfsd; outputs bit-identical to V2; times vs V2 (replay 80 s, plain
   270 s); P4 here.

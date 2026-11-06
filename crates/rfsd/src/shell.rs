@@ -2,8 +2,9 @@
 //! fixed path.
 //!
 //! Run as root (sudo). In a new mount namespace it bind-mounts the rfsd
-//! mount at `src` (default `/rfs/src`) and the real output directory at
-//! `<src>/out` (design C1: `out/` stays a real XFS directory until M4), then
+//! mount at `src` (default `/rfs/src`) and, with `--out`, a real output
+//! directory at `<src>/out` (M3 design C1); without it `out/` is rfsd's own
+//! (M4 lazy outputs). Then it
 //! drops to the invoking user (`SUDO_UID`/`SUDO_GID`, or `--uid/--gid`) and
 //! execs the command in `<src>/<cwd>`. Every record made inside then names
 //! `/rfs/src/...` paths only, whichever checkout is mounted.
@@ -22,7 +23,9 @@ use anyhow::{bail, Context, Result};
 
 pub struct Options {
     pub mnt: PathBuf,
-    pub out: PathBuf,
+    /// Real directory bound at `<src>/out`; `None` (M4): `out/` lives in
+    /// rfsd's upper layer, where replayed outputs can be lazy.
+    pub out: Option<PathBuf>,
     pub src: PathBuf,
     pub cwd: PathBuf,
     pub uid: u32,
@@ -66,7 +69,9 @@ pub fn run(o: &Options) -> Result<()> {
         bail!("rfsd shell must run as root (sudo); it drops to the calling user");
     }
     std::fs::create_dir_all(&o.src).with_context(|| o.src.display().to_string())?;
-    std::fs::create_dir_all(&o.out).with_context(|| o.out.display().to_string())?;
+    if let Some(out) = &o.out {
+        std::fs::create_dir_all(out).with_context(|| out.display().to_string())?;
+    }
     check(unsafe { libc::unshare(libc::CLONE_NEWNS) }, "unshare(CLONE_NEWNS)")?;
     let root = c(Path::new("/"))?;
     check(
@@ -89,7 +94,9 @@ pub fn run(o: &Options) -> Result<()> {
             out_mp.display()
         );
     }
-    bind(&o.out, &out_mp)?;
+    if let Some(out) = &o.out {
+        bind(out, &out_mp)?;
+    }
     let mut cmd = Command::new(&o.cmd[0]);
     cmd.args(&o.cmd[1..])
         .current_dir(o.src.join(&o.cwd))

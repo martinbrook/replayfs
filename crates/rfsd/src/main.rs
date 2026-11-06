@@ -1,4 +1,4 @@
-//! `rfsd import | mount | shell` (M3). See docs/m3-design.md.
+//! `rfsd import | mount | shell` (M3, M4). See docs/m3-design.md, docs/m4-design.md.
 
 use std::path::PathBuf;
 
@@ -9,7 +9,8 @@ const USAGE: &str = "usage:
   rfsd import --top <repo client> --manifest <resolved manifest.xml> --index <file> --store <dir> [-j N] [--no-cache]
   rfsd mount  --index <file> --store <dir> --upper <dir> --mnt <dir> [--state <dir>]
               [--uid N --gid N] [--strict-ro] [--no-passthrough] [--threads N]
-  rfsd shell  --mnt <dir> --out <dir> [--src /rfs/src] [--cwd rel] -- cmd args...";
+              [--out-store <dir>]   (M4: store whose CAS holds lazy outputs' blobs)
+  rfsd shell  --mnt <dir> [--out <dir>] [--src /rfs/src] [--cwd rel] -- cmd args...";
 
 struct Args(Vec<String>);
 
@@ -124,6 +125,7 @@ fn main() -> Result<()> {
                 .transpose()?
                 .or(env_u32("SUDO_GID"))
                 .unwrap_or(0);
+            let out_store = a.opt("--out-store").map(PathBuf::from);
             let strict_ro = a.flag("--strict-ro");
             let no_passthrough = a.flag("--no-passthrough");
             let threads = a.opt("--threads").map(|v| v.parse()).transpose()?.unwrap_or(32);
@@ -147,6 +149,7 @@ fn main() -> Result<()> {
                     gid,
                     strict_ro,
                     no_passthrough,
+                    out_cas: out_store.map(|s| rfs_store::cas::Cas::new(s.join("cas"))),
                 },
             )?;
             let mut cfg = fuser::Config::default();
@@ -171,7 +174,7 @@ fn main() -> Result<()> {
         "shell" => {
             let o = shell::Options {
                 mnt: PathBuf::from(a.req("--mnt")?),
-                out: PathBuf::from(a.req("--out")?),
+                out: a.opt("--out").map(PathBuf::from),
                 src: PathBuf::from(a.opt("--src").unwrap_or_else(|| "/rfs/src".into())),
                 cwd: PathBuf::from(a.opt("--cwd").unwrap_or_default()),
                 uid: a

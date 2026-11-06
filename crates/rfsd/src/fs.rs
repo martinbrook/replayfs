@@ -20,6 +20,13 @@
 //!   pid and command name of the caller; `strict_ro` refuses them with EROFS.
 //!   That log is the read-only source check of the design (decision 3).
 //!
+//! M4 lazy outputs: a regular upper file with xattr `trusted.rfs.blob`
+//! (the BLAKE3 of a CAS blob) is *lazy*: it is a sparse placeholder of the
+//! blob's size, opens for read are served from the blob, `user.rfs.blake3`
+//! answers the digest, and any open for write (or truncate) turns it into a
+//! real file first. rfs-exec makes one by `mknod` + `setxattr(user.rfs.link)`
+//! + `rename` through the mount (docs/m4-design.md L2-L5).
+//!
 //! Directory renames of base directories return EXDEV (as overlayfs without
 //! redirect_dir); tools fall back to copy + delete.
 
@@ -45,6 +52,12 @@ use crate::blobs::Blobs;
 use crate::index::{Index, Kind};
 
 pub const XATTR_HASH: &str = "user.rfs.blake3";
+/// Set by rfs-exec on an empty upper file to make it a lazy copy of a blob.
+pub const XATTR_LINK: &str = "user.rfs.link";
+/// Stored on a lazy placeholder in the upper dir (needs root to set/read).
+const XATTR_BLOB: &std::ffi::CStr = c"trusted.rfs.blob";
+/// Scratch directory in the upper root for realizing lazy files; hidden.
+const WORK: &str = ".rfs-work";
 const BASE_TTL: Duration = Duration::from_secs(86400);
 const ZERO: Duration = Duration::ZERO;
 
@@ -62,6 +75,9 @@ pub struct Config {
     /// Serve reads and writes through the daemon even if the kernel
     /// supports passthrough (tests; kernels before 6.9 do this anyway).
     pub no_passthrough: bool,
+    /// M4: CAS of the action store whose blobs lazy outputs point at
+    /// (rfsd's own CAS is searched too; both are content-addressed).
+    pub out_cas: Option<rfs_store::cas::Cas>,
 }
 
 #[derive(Clone)]
@@ -80,6 +96,7 @@ struct Dyn {
 }
 
 struct Open {
+    ino: u64,
     file: File,
     /// A CAS blob of a base file (read-only).
     base: bool,
@@ -165,6 +182,38 @@ fn comm(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+/// The blob a lazy placeholder points at, if `up` is one.
+fn lazy_blob(up: &Path) -> Option<rfs_store::Digest> {
+    let c = cstr(up).ok()?;
+    let mut v = [0u8; 32];
+    let n = unsafe { libc::lgetxattr(c.as_ptr(), XATTR_BLOB.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+    (n == 32).then_some(rfs_store::Digest(v))
+}
+
+/// `lazy_blob` for an upper entry already stat'ed: only non-empty regular
+/// files can be lazy (an empty one with the xattr is an unfinished link).
+fn lazy_of(up: &Path, m: &Metadata) -> Option<rfs_store::Digest> {
+    (m.is_file() && m.size() > 0).then(|| lazy_blob(up)).flatten()
+}
+
+fn copy_times(from: &Metadata, to: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let t = [
+        libc::timespec {
+            tv_sec: from.atime() as libc::time_t,
+            tv_nsec: from.atime_nsec() as libc::c_long,
+        },
+        libc::timespec {
+            tv_sec: from.mtime() as libc::time_t,
+            tv_nsec: from.mtime_nsec() as libc::c_long,
+        },
+    ];
+    if unsafe { libc::futimens(to.as_raw_fd(), t.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl RfsFs {
     pub fn new(idx: Index, blobs: Blobs, cfg: Config) -> io::Result<RfsFs> {
         fs::create_dir_all(&cfg.upper)?;
@@ -202,9 +251,15 @@ impl RfsFs {
         }
         // Which upper directories exist (so lookups in untouched base
         // directories skip the upper lstat).
+        let work = cfg.upper.join(WORK);
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir(&work)?;
         let mut stack = vec![PathBuf::new()];
         while let Some(rel) = stack.pop() {
             for e in fs::read_dir(cfg.upper.join(&rel))?.flatten() {
+                if rel.as_os_str().is_empty() && e.file_name() == WORK {
+                    continue;
+                }
                 if e.file_type()?.is_dir() {
                     stack.push(rel.join(e.file_name()));
                 }
@@ -267,6 +322,9 @@ impl RfsFs {
 
     /// Resolve `parent/name` in the merged view.
     fn resolve(&self, parent: u64, name: &OsStr) -> Result<Option<(u64, Src)>, Errno> {
+        if parent == 1 && name == WORK {
+            return Ok(None);
+        }
         let (found, base) = {
             let d = self.d.read().unwrap();
             let ppath = self.path_of(&d, parent).ok_or(Errno::ENOENT)?;
@@ -377,7 +435,14 @@ impl RfsFs {
         FileAttr {
             ino: INodeNo(ino),
             size: m.size(),
-            blocks: m.blocks(),
+            // A lazy placeholder has no blocks; report them as if the data
+            // were there, so tools that guess sparseness from st_blocks
+            // (tar, cp) read it (design F4).
+            blocks: if m.is_file() && m.blocks() == 0 {
+                m.size().div_ceil(512)
+            } else {
+                m.blocks()
+            },
             atime: ts(m.atime(), m.atime_nsec()),
             mtime: ts(m.mtime(), m.mtime_nsec()),
             ctime: ts(m.ctime(), m.ctime_nsec()),
@@ -505,6 +570,104 @@ impl RfsFs {
         Ok(())
     }
 
+    /// Path of CAS blob `d` (the output store first, then rfsd's own).
+    fn blob_path(&self, d: &rfs_store::Digest) -> Option<PathBuf> {
+        self.cfg
+            .out_cas
+            .iter()
+            .chain(std::iter::once(self.blobs.cas()))
+            .map(|c| c.path(d))
+            .find(|p| p.exists())
+    }
+
+    /// Turn the lazy upper file `up` into a real one with the blob's bytes
+    /// (or empty, `trunc`), before anything can write to it (design L5,
+    /// F2). Keeps mode, owner and times. A file with one link is rebuilt
+    /// in the work dir and renamed over the placeholder, so a crash leaves
+    /// either the placeholder or the real file; with hard links it is
+    /// filled in place to keep them shared.
+    fn realize(&self, up: &Path, trunc: bool) -> io::Result<()> {
+        let Some(d) = lazy_blob(up) else { return Ok(()) };
+        let m = fs::symlink_metadata(up)?;
+        // An empty file with the xattr is a link interrupted before its size
+        // was set: its content is empty.
+        let blob = if trunc || m.size() == 0 {
+            None
+        } else {
+            Some(File::open(
+                self.blob_path(&d)
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?,
+            )?)
+        };
+        let fill = |f: &File| -> io::Result<()> {
+            f.set_len(0)?;
+            if let Some(mut b) = blob.as_ref() {
+                io::copy(&mut b, &mut &*f)?;
+            }
+            copy_times(&m, f)
+        };
+        if m.nlink() == 1 {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let tmp = self
+                .cfg
+                .upper
+                .join(WORK)
+                .join(SEQ.fetch_add(1, Ordering::Relaxed).to_string());
+            let f = sys_open(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, m.mode() & 0o7777)?;
+            let r = fill(&f)
+                .and_then(|()| {
+                    fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(m.mode() & 0o7777))
+                })
+                .and_then(|()| lchown(&tmp, m.uid(), m.gid()))
+                .and_then(|()| fs::rename(&tmp, up));
+            if r.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            r
+        } else {
+            let f = sys_open(up, libc::O_WRONLY, 0)?;
+            fill(&f)?;
+            let c = cstr(up)?;
+            if unsafe { libc::lremovexattr(c.as_ptr(), XATTR_BLOB.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    /// `setxattr(user.rfs.link, digest)` on an empty upper file: make it a
+    /// lazy copy of that blob (design L3).
+    fn link_blob(&self, req: &Request, ino: u64, v: &[u8]) -> Result<(), Errno> {
+        let (path, src) = self.lookup_ino(ino)?;
+        let Src::Upper(m) = src else { return Err(Errno::EPERM) };
+        let d: [u8; 32] = v.try_into().map_err(|_| Errno::EINVAL)?;
+        if !m.is_file() || m.size() != 0 || (req.uid() != 0 && req.uid() != m.uid()) {
+            return Err(Errno::EPERM);
+        }
+        // An open fd could still write to the placeholder behind rfsd's
+        // back (passthrough) and make it differ from the blob (design F2).
+        if self.files.lock().unwrap().values().any(|o| o.ino == ino) {
+            return Err(Errno::EBUSY);
+        }
+        let d = rfs_store::Digest(d);
+        let blob = self.blob_path(&d).ok_or(Errno::ENOENT)?;
+        let size = fs::metadata(&blob).map_err(err)?.len();
+        self.check_writable(req, "link_blob", &path)?;
+        if size == 0 {
+            return Ok(());
+        }
+        let up = self.cfg.upper.join(&path);
+        let c = cstr(&up).map_err(err)?;
+        if unsafe { libc::lsetxattr(c.as_ptr(), XATTR_BLOB.as_ptr(), d.0.as_ptr().cast(), 32, 0) } != 0 {
+            return Err(err(io::Error::last_os_error()));
+        }
+        // Size last: a crash in between leaves an empty file (a temporary
+        // name of rfs-exec) with a stale xattr, which realize/link handle.
+        sys_open(&up, libc::O_WRONLY, 0)
+            .and_then(|f| f.set_len(size))
+            .map_err(err)
+    }
+
     /// CAS digest of base file `i`'s checked-out content: the Git blob, or
     /// for files converted by `.gitattributes` the bytes import stored.
     fn content(&self, i: u32) -> io::Result<rfs_store::Digest> {
@@ -599,6 +762,9 @@ impl RfsFs {
         }
         if upper_dir {
             for e in fs::read_dir(self.cfg.upper.join(&path)).map_err(err)?.flatten() {
+                if ino == 1 && e.file_name() == WORK {
+                    continue;
+                }
                 let m = e.metadata().map_err(err)?;
                 names.entry(e.file_name()).or_insert((None, None)).1 = Some(m);
             }
@@ -829,6 +995,9 @@ impl Filesystem for RfsFs {
                 std::os::unix::fs::lchown(&up, uid, gid).map_err(err)?;
             }
             if let Some(sz) = size {
+                if let Src::Upper(_) = src {
+                    self.realize(&up, sz == 0).map_err(err)?;
+                }
                 let via_fh = fh.and_then(|fh| self.files.lock().unwrap().get(&fh.0).map(|o| o.file.set_len(sz)));
                 match via_fh {
                     Some(r) => r.map_err(err)?,
@@ -867,8 +1036,42 @@ impl Filesystem for RfsFs {
         }
     }
 
-    fn mknod(&self, _req: &Request, _p: INodeNo, _n: &OsStr, _m: u32, _u: u32, _r: u32, reply: ReplyEntry) {
-        reply.error(Errno::EPERM);
+    /// Regular files, FIFOs and sockets (Soong's `out/.ninja_fifo`); no
+    /// device nodes.
+    fn mknod(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        _rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        let r = (|| -> Result<(u64, Src), Errno> {
+            let fmt = mode & libc::S_IFMT;
+            if ![libc::S_IFREG, libc::S_IFIFO, libc::S_IFSOCK].contains(&fmt) {
+                return Err(Errno::EPERM);
+            }
+            let cpath = self.prepare_create(req, "mknod", parent.0, name)?;
+            let up = self.cfg.upper.join(&cpath);
+            let c = cstr(&up).map_err(err)?;
+            if unsafe { libc::mknod(c.as_ptr(), fmt | (mode & !umask & 0o7777), 0) } != 0 {
+                return Err(err(io::Error::last_os_error()));
+            }
+            fs::set_permissions(
+                &up,
+                std::os::unix::fs::PermissionsExt::from_mode(mode & !umask & 0o7777),
+            )
+            .map_err(err)?;
+            lchown(&up, req.uid(), req.gid()).map_err(err)?;
+            let ino = self.created(parent.0, name, &cpath, false);
+            Ok((ino, Src::Upper(fs::symlink_metadata(&up).map_err(err)?)))
+        })();
+        match r {
+            Ok((ino, src)) => self.reply_entry(reply, ino, &src),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, umask: u32, reply: ReplyEntry) {
@@ -997,28 +1200,54 @@ impl Filesystem for RfsFs {
         }
     }
 
-    fn link(&self, _req: &Request, _ino: INodeNo, _np: INodeNo, _nn: &OsStr, reply: ReplyEntry) {
-        reply.error(Errno::EPERM);
+    /// Hard links (M4: actions in `out/` make them). A base file is copied
+    /// up first. Each name gets its own inode number in rfsd (inodes are
+    /// per path), but both share the upper file: content, size, mode and
+    /// lazy state stay common; `st_ino` differs.
+    fn link(&self, req: &Request, ino: INodeNo, newparent: INodeNo, newname: &OsStr, reply: ReplyEntry) {
+        let r = (|| -> Result<(u64, Src), Errno> {
+            let (spath, ssrc) = self.lookup_ino(ino.0)?;
+            if self.is_dir(&ssrc) {
+                return Err(Errno::EPERM);
+            }
+            let cpath = self.prepare_create(req, "link", newparent.0, newname)?;
+            self.copy_up(req, &spath, &ssrc)?;
+            let up = self.cfg.upper.join(&cpath);
+            fs::hard_link(self.cfg.upper.join(&spath), &up).map_err(err)?;
+            let ino = self.created(newparent.0, newname, &cpath, false);
+            Ok((ino, Src::Upper(fs::symlink_metadata(&up).map_err(err)?)))
+        })();
+        match r {
+            Ok((ino, src)) => self.reply_entry(reply, ino, &src),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let f = flags.0;
         let write = f & libc::O_ACCMODE != libc::O_RDONLY || f & libc::O_TRUNC != 0;
-        let r = (|| -> Result<(File, bool, PathBuf), Errno> {
+        let r = (|| -> Result<(File, bool, PathBuf, bool), Errno> {
             let (path, src) = self.lookup_ino(ino.0)?;
             let up = self.cfg.upper.join(&path);
             if write {
                 self.copy_up(req, &path, &src)?;
                 if let Src::Upper(_) = src {
                     self.check_writable(req, "open_write", &path)?;
+                    self.realize(&up, f & libc::O_TRUNC != 0).map_err(err)?;
                 }
                 let keep = f & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY);
-                return Ok((sys_open(&up, keep, 0).map_err(err)?, false, up));
+                return Ok((sys_open(&up, keep, 0).map_err(err)?, false, up, false));
             }
             match src {
-                Src::Upper(_) => {
+                Src::Upper(m) => {
+                    if let Some(d) = lazy_of(&up, &m) {
+                        // Served from the blob, like a base file, but never
+                        // FOPEN_KEEP_CACHE: the inode can become real.
+                        let blob = self.blob_path(&d).ok_or(Errno::EIO)?;
+                        return Ok((File::open(&blob).map_err(err)?, true, blob, false));
+                    }
                     let keep = f & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY | libc::O_TRUNC);
-                    Ok((sys_open(&up, keep, 0).map_err(err)?, false, up))
+                    Ok((sys_open(&up, keep, 0).map_err(err)?, false, up, false))
                 }
                 Src::Base(i) => {
                     let n = self.idx.node(i);
@@ -1027,15 +1256,15 @@ impl Filesystem for RfsFs {
                     }
                     let d = self.content(i).map_err(err)?;
                     let blob = self.blobs.cas().path(&d);
-                    Ok((File::open(&blob).map_err(err)?, true, blob))
+                    Ok((File::open(&blob).map_err(err)?, true, blob, true))
                 }
             }
         })();
         match r {
-            Ok((file, base, bpath)) => {
+            Ok((file, base, bpath, keep)) => {
                 let fh = self.new_fh();
                 let b = self.backing(ino.0, base, &bpath, |f| reply.open_backing(f));
-                let flags = if base && b.is_none() {
+                let flags = if keep && b.is_none() {
                     FopenFlags::FOPEN_KEEP_CACHE
                 } else {
                     FopenFlags::empty()
@@ -1043,6 +1272,7 @@ impl Filesystem for RfsFs {
                 self.files.lock().unwrap().insert(
                     fh,
                     Open {
+                        ino: ino.0,
                         file,
                         base,
                         _backing: b.clone(),
@@ -1238,8 +1468,14 @@ impl Filesystem for RfsFs {
         );
     }
 
-    fn setxattr(&self, _req: &Request, _ino: INodeNo, _n: &OsStr, _v: &[u8], _f: i32, _p: u32, reply: ReplyEmpty) {
-        reply.error(Errno::from_i32(libc::ENOTSUP));
+    fn setxattr(&self, req: &Request, ino: INodeNo, n: &OsStr, v: &[u8], _f: i32, _p: u32, reply: ReplyEmpty) {
+        if n != XATTR_LINK {
+            return reply.error(Errno::from_i32(libc::ENOTSUP));
+        }
+        match self.link_blob(req, ino.0, v) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
@@ -1254,6 +1490,7 @@ impl Filesystem for RfsFs {
                     None => self.blobs.hash(n.proj(), &n.oid()).map_err(err),
                 }
             }
+            Ok((p, Src::Upper(m))) => lazy_of(&self.cfg.upper.join(p), &m).ok_or(Errno::from_i32(libc::ENODATA)),
             Ok(_) => Err(Errno::from_i32(libc::ENODATA)),
             Err(e) => Err(e),
         };
@@ -1305,6 +1542,7 @@ impl Filesystem for RfsFs {
                 self.files.lock().unwrap().insert(
                     fh,
                     Open {
+                        ino,
                         file,
                         base: false,
                         _backing: b.clone(),
