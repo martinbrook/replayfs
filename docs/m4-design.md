@@ -3,7 +3,10 @@
 Status (2026-11-06): design approved (D11, W4 included); L1-L6 built, W1 passes in the cloud
 (`sudo tests/m4/w1-test.sh`, also with `RFSD_ARGS=--no-passthrough`). W2 libbase:
 outputs = V2, replay 90 s vs 80 s, the gap is Ninja's per-edge FUSE requests;
-Ninja patch 0002 (D12) built, W1 passes with it, VM rerun pending. Milestone tag:
+Ninja patch 0002 (D12): W1 passes; W2 rerun all 5,593 outputs = V2, 4,925
+depfiles handed over, action window 26 s -> 13 s (V2 8 s), rfsd requests
+299k -> 156k; wall 90.2 s unchanged because Ninja's graph load on the mount
+varied (64 s vs 78 s). Next: W3 full droid. Milestone tag:
 **M4**. The P4 resume test (SourceFS comparison) is folded in.
 
 Exit criteria (plan section 4): a full-replay AOSP build materializes only the
