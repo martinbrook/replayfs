@@ -108,4 +108,7 @@ Records made before M3 hold `/home/vgrade/aosp` paths and don't replay at
   source-tree writes. Against run B 46,706 outputs differ, mostly the build
   date in aapt2's version string (`.flat`, APK `resources.pb`); not a replay
   difference. All 73.3M source checks hit the hash cache filled by record, so
-  `oid` answered 0: a replay with the hash cache moved aside measures it.
+  `oid` answered 0. A warm replay with the hash cache moved aside (v4-oid):
+  751 s (+80 s, mostly re-hashing 3.45 GiB of outputs), 223,142 hits / 67
+  misses, same 7 image diffs; all 278,525 first checks of source files
+  answered from Git OIDs with 0 bytes read.
