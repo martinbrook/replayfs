@@ -1,0 +1,100 @@
+# M4: lazy outputs, design and validation
+
+Status (2026-11-06): design proposed, nothing built yet. Milestone tag:
+**M4**. The P4 resume test (SourceFS comparison) is folded in.
+
+Exit criteria (plan section 4): a full-replay AOSP build materializes only the
+files that are touched, so disk use is tens of GB rather than hundreds; with
+the working set in tmpfs, full-droid replay (100% hits, Soong analysis
+excluded) in under 15 min.
+
+Where we start (M3 V4, outputs reflinked into a real XFS `out/`): cold replay
+1,923 s, warm 671 s; RAM-disk run R2 722 s. V4's `out/` is 119 GB apparent
+(~25 GB unique blocks), 358,982 outputs. Remaining replay costs from the M1+
+profile: per-output XFS metadata work for reflink + rename (`xfs_buf_lock` /
+`ilock` ~33% of rfs-exec samples in run K), hash-cache seeding of every output
+(`wait_past`), input checks (52% of R's time), 175 s Ninja startup.
+
+## 1. Proposal
+
+`out/` moves into rfsd's upper layer (ends D8). A replayed output becomes a
+**lazy file**: a real entry in the upper directory that holds no data and
+points at its CAS blob. Reads are passthrough to the blob, so nothing is
+copied unless something writes to the file.
+
+| # | Proposal | Detail |
+|---|---|---|
+| L1 | `out/` in the upper layer (plan 3.2; ends D8) | `rfsd shell` without `--out` leaves `out/` to rfsd. rfsd gains what a build needs there and the source tree never did: `mknod` (FIFOs: Soong's `out/.ninja_fifo`), `link` (hard links), `fsync`. `--out` stays for comparison runs. |
+| L2 | Lazy file = sparse placeholder + xattr | In the upper dir: a regular file, `ftruncate`d to the blob size (no blocks), real mode and mtime, xattr `trusted.rfs.blob` = BLAKE3. Survives an rfsd restart and keeps `stat` right with no extra state; `du` of the upper dir is the real disk use. |
+| L3 | Link protocol through the mount | rfs-exec: `open(tmp, O_CREAT\|O_EXCL)`, `fsetxattr(fd, "user.rfs.link", digest)`, `fchmod`, `rename(tmp, dest)`. rfsd accepts the link only on an empty file whose blob is in the CAS. Every step goes through FUSE, so the kernel's caches stay coherent by construction (no out-of-band notify). About 5 requests per output; a batched socket request is the fallback if the profile says so. Without rfsd (real `out/`), rfs-exec materializes as today. |
+| L4 | Input checks of lazy files from the xattr | `user.rfs.blake3` on a lazy file returns its digest, like a source file's OID answer. No hashing and no hash-cache seeding for lazy outputs (D7 seeding stays for real files). |
+| L5 | Any write makes it real | `open` with write access or `O_TRUNC`, `truncate`, and `fallocate` convert the file before rfsd replies: `O_TRUNC` -> empty real file, otherwise copy-up (reflink from the CAS when on the same XFS, else copy), then the xattr is dropped. `chmod`, `utimens`, `rename`, `link`, `unlink` keep it lazy. |
+| L6 | Depfiles stay byte-copied | Ninja reads each depfile serially, then deletes it; the PR #9 fix (copy it so it is in page cache) stays. |
+
+What the M4 run measures (exit criterion): the upper layer (the `out/` working
+set: placeholders, Soong's outputs, missed actions' outputs) in **tmpfs**, the
+store on the HDD XFS, full-droid replay of the V4 store. Also with the upper on
+HDD, cold and warm. Guess, not measured: tmpfs warm around 8-10 min, because
+per-output XFS metadata work, seeding and most output reads go away; Ninja
+startup (175 s) and input checks stay.
+
+## 2. Contradictions with the plan
+
+- **M4-C1.** The plan puts the whole working set in tmpfs. M4 puts only the
+  upper layer there and leaves the store (93 GB) on the HDD, since a full
+  replay reads almost no blobs. This is a harder test; if it misses 15 min,
+  the fallback is the R2 setup (store in a RAM-disk too).
+- **M4-C2.** Plan 3.4 says a replayed output that is identical can keep its
+  old mtime (`restat`). Not done in M0-M3 and not proposed here: outputs get
+  the link time as mtime, as today.
+- D8 (`out/` real until M4) ends, as it said it would.
+
+## 3. What could make a replayed output differ
+
+| # | Risk | Guard |
+|---|---|---|
+| F1 | A lazy file reads a different blob than its xattr says | One xattr is both what reads are served from and what checks answer. Set only through L3, which checks the blob exists in the CAS (write-once, named by its BLAKE3). |
+| F2 | A write bypasses rfsd (passthrough) and leaves a stale digest: a later check matches old content | Conversion (L5) happens in `open`/`setattr`/`fallocate` before the reply, so no writable fd ever points at the blob, and the blob fd is read-only. Test: every write path (`O_WRONLY`, `O_RDWR`, `O_APPEND`, `O_TRUNC`, `truncate`, `fallocate`, `copy_file_range` into it, `mmap` write) then a check. |
+| F3 | Stale cached attrs (size/mtime/ctime) feed the hash-cache key of a real file in `out/` | Upper file attrs keep TTL 0 (as M3). If the libbase run shows the cost of that, a TTL comes with explicit invalidation and its own test. |
+| F4 | `st_blocks` = 0 on a non-empty file: tools that treat that as sparse (tar, cp) | rfsd reports `st_blocks` from the size for lazy files; `SEEK_DATA/HOLE` go to the blob through passthrough. |
+| F5 | Blob deleted from the store while a lazy file points at it | Read fails with EIO (loud, not wrong). No store GC exists yet; M7's GC must treat lazy files as roots. Rule until then: don't delete store blobs while an `out/` uses them. |
+| F6 | rfsd killed or restarted | Placeholders are the state; a half-done link is an empty file under a temporary name (rename comes last). Tested by remount in W1, crash in P4. |
+| F7 | Kernel allows one passthrough backing per inode | Opening a lazy file for write while another process reads it fails with EIO (loud). Same as M3 for sources; more likely in `out/`. Counted in the logs. |
+| F8 | Moving `out/` under FUSE changes what actions observe (`st_dev`, `st_ino`, listing order, `/proc/self/mountinfo`) | Observations don't include `dev`/`ino`; listings are hashed sorted. mountinfo: one mount fewer than M3 (no `out/` bind); actions that read it are already uncacheable or recorded. W2 compares outputs with V2 and plain. |
+| F9 | Upper in tmpfs is lost on reboot | Same as `rm -rf out/`: Ninja's log is in `out/` too, so the next build rebuilds or replays everything. |
+
+## 4. P4: resume after a killed build
+
+Plan 5.9 / M7: a record run killed mid-build must replay every completed
+action, with outputs bit-identical to a clean build. M4 runs it early, at
+libbase scale (full droid would need a fresh 6 h record and stays in M7).
+
+- Fresh store, libbase closure (`tests/m1/coverage.sh`) on rfsd with lazy
+  `out/`. Record, `kill -9` the whole build process group at ~30% of actions,
+  restart `m`; again at ~70%. Pass: every action completed before the kill
+  replays (hits = actions recorded before the kill), the rest record, all
+  outputs bit-identical to an uninterrupted run, no record whose blobs are
+  missing (`put_record` is written after the blobs).
+- Same kill during a lazy replay: the restart replays the rest, no half-linked
+  outputs remain (F6).
+- Process kill only: no power-loss test (store writes are not fsynced; that is
+  M7).
+
+## 5. Validation
+
+- **W1 (cloud):** `tests/m4/w1-test.sh` on the M0 exit test project with
+  `out/` in rfsd: lazy replay is bit-identical when read through the mount;
+  the upper dir uses ~0 blocks; checks answered from the xattr (0 bytes read);
+  every write path of F2 makes the file real and the next check sees the new
+  content; `chmod`/`touch`/rename/hard link keep it lazy; FIFO and hard links
+  work; lazy files survive a remount.
+- **W2 (VM):** libbase closure, plain + record + lazy replay on rfsd with
+  `out/` in rfsd; outputs bit-identical to V2; times vs V2 (replay 80 s, plain
+  270 s); P4 here.
+- **W3 (VM):** full-droid replay of the V4 store (no new record): upper on
+  HDD cold + warm, then upper in tmpfs cold + warm (exit criterion). Every
+  output read through the mount and compared with V4's record hashes; disk
+  use of the upper dir and the store growth.
+- **W4 (VM, overnight, optional):** full-droid plain build with `out/` in
+  rfsd, against V3 (18,084 s with `out/` real) and native (16,774 s). Tells
+  us what L1 costs a normal (non-replay) build.
