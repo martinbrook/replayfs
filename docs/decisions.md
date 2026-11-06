@@ -69,6 +69,16 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 <a id="d8"></a>
 
+## D9. M3: the 2-minute checkout target is met by incremental import
+
+**Milestone:** M3. **Decided:** 2026-11-06 by martin.
+
+A cold first import of AOSP 16 takes ~310 s on the VM's HDD pool (random reads of tree objects and blob headers; more jobs don't help). `rfsd import` keeps each project's listing in `<store>/importcache`, keyed by git version, commit, project path and checkout-conversion config, so a re-import after `repo sync` relists only projects that moved. The first cold import stays a known limit until an index is served (M5/M6).
+
+**Replay-divergence risk:** a stale cached listing would serve an old tree. The key covers every input of the listing; converted content must still be in the CAS or the entry is ignored; V1 checks cached, uncached and post-commit imports give the same index.
+
+<a id="d8"></a>
+
 ## D8. M3: `out/` stays a real directory until M4 (contradicts plan 3.2)
 
 **Milestone:** M3. **Decided:** 2026-11-03 by martin.
