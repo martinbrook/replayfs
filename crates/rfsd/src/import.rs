@@ -248,8 +248,160 @@ fn convert(
     Ok(changed)
 }
 
-fn list_project(gitdir: &Path, rev: &str, proj: u32, prefix: &str, cas: &Cas) -> Result<Listed> {
+/// What a project's listing depends on besides its commit: checkout
+/// conversion settings outside the tree. Part of the listing cache key.
+fn conversion_inputs(gitdir: &Path) -> Vec<u8> {
+    let mut v = Vec::new();
+    for key in ["core.autocrlf", "core.eol"] {
+        v.extend_from_slice(git_config(gitdir, key).unwrap_or_default().as_bytes());
+        v.push(0);
+    }
+    if let Ok(o) = git(gitdir)
+        .args(["config", "--get-regexp", r"^filter\."])
+        .stderr(Stdio::null())
+        .output()
+    {
+        v.extend_from_slice(&o.stdout);
+    }
+    v.push(0);
+    v.extend_from_slice(&std::fs::read(gitdir.join("info/attributes")).unwrap_or_default());
+    v
+}
+
+/// Listing cache (M3): a project's listing is a function of its commit, its
+/// path and [`conversion_inputs`], so a re-import after `repo sync` lists
+/// only the projects that moved. `<store>/importcache/<key>`, written
+/// atomically. Replay-divergence risk (design E8): a stale entry would serve
+/// an old tree; the key holds every input of the listing, and converted
+/// content must still be in the CAS or the entry is ignored.
+struct ListCache {
+    dir: PathBuf,
+    git_version: Vec<u8>,
+}
+
+const LIST_MAGIC: &[u8; 8] = b"RFSLST01";
+
+impl ListCache {
+    fn new(store: &Path) -> Result<ListCache> {
+        let o = Command::new("git").arg("--version").output()?;
+        Ok(ListCache {
+            dir: store.join("importcache"),
+            git_version: o.stdout,
+        })
+    }
+
+    fn key(&self, gitdir: &Path, commit: &str, prefix: &str) -> PathBuf {
+        let mut h = blake3::Hasher::new();
+        h.update(b"rfs import listing v1\0");
+        h.update(&self.git_version);
+        for part in [commit.as_bytes(), prefix.as_bytes(), &conversion_inputs(gitdir)] {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+        self.dir.join(h.finalize().to_hex().as_str())
+    }
+
+    fn load(&self, f: &Path, proj: u32, cas: &Cas) -> Option<Listed> {
+        let b = std::fs::read(f).ok()?;
+        let mut r = b.get(8..)?;
+        if b.get(..8)? != LIST_MAGIC {
+            return None;
+        }
+        fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (a, rest) = (r.get(..n)?, r.get(n..)?);
+            *r = rest;
+            Some(a)
+        }
+        let u32_ = |r: &mut &[u8]| Some(u32::from_le_bytes(take(r, 4)?.try_into().ok()?));
+        let converted = u32_(&mut r)? as usize;
+        let mut entries = Vec::new();
+        while !r.is_empty() {
+            let n = u32_(&mut r)? as usize;
+            let path = take(&mut r, n)?.to_vec();
+            let kind = Kind::from_u8(take(&mut r, 1)?[0]);
+            let flags = take(&mut r, 1)?[0];
+            let size = u64::from_le_bytes(take(&mut r, 8)?.try_into().ok()?);
+            let oid: [u8; 20] = take(&mut r, 20)?.try_into().ok()?;
+            let n = u32_(&mut r)? as usize;
+            let link = take(&mut r, n)?.to_vec();
+            let conv = if flags & 2 != 0 {
+                let d: [u8; 32] = take(&mut r, 32)?.try_into().ok()?;
+                if !cas.contains(&rfs_store::Digest(d)) {
+                    return None;
+                }
+                Some(d)
+            } else {
+                None
+            };
+            entries.push((
+                path,
+                Entry {
+                    kind,
+                    exec: flags & 1 != 0,
+                    size,
+                    oid,
+                    proj: if flags & 8 != 0 { proj } else { u32::MAX },
+                    link,
+                    converted: conv,
+                    readonly: flags & 4 != 0,
+                },
+            ));
+        }
+        Some(Listed { entries, converted })
+    }
+
+    fn store(&self, f: &Path, l: &Listed) -> Result<()> {
+        let mut b = LIST_MAGIC.to_vec();
+        b.extend_from_slice(&(l.converted as u32).to_le_bytes());
+        for (path, e) in &l.entries {
+            b.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            b.extend_from_slice(path);
+            b.push(e.kind as u8);
+            let flags = e.exec as u8
+                | (e.converted.is_some() as u8) << 1
+                | (e.readonly as u8) << 2
+                | ((e.proj != u32::MAX) as u8) << 3;
+            b.push(flags);
+            b.extend_from_slice(&e.size.to_le_bytes());
+            b.extend_from_slice(&e.oid);
+            b.extend_from_slice(&(e.link.len() as u32).to_le_bytes());
+            b.extend_from_slice(&e.link);
+            if let Some(d) = e.converted {
+                b.extend_from_slice(&d);
+            }
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        let tmp = f.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&tmp, &b)?;
+        std::fs::rename(&tmp, f)?;
+        Ok(())
+    }
+}
+
+/// List a project, from the listing cache when its inputs are unchanged.
+fn list_cached(
+    gitdir: &Path,
+    rev: &str,
+    proj: u32,
+    prefix: &str,
+    cas: &Cas,
+    cache: Option<&ListCache>,
+) -> Result<(Listed, bool)> {
     let commit = resolve_rev(gitdir, rev)?;
+    let Some(c) = cache else {
+        return Ok((list_project(gitdir, &commit, proj, prefix, cas)?, false));
+    };
+    let f = c.key(gitdir, &commit, prefix);
+    if let Some(l) = c.load(&f, proj, cas) {
+        return Ok((l, true));
+    }
+    let l = list_project(gitdir, &commit, proj, prefix, cas)?;
+    c.store(&f, &l)?;
+    Ok((l, false))
+}
+
+fn list_project(gitdir: &Path, commit: &str, proj: u32, prefix: &str, cas: &Cas) -> Result<Listed> {
+    let commit = commit.to_string();
     let mut child = git(gitdir)
         .args(["ls-tree", "-r", "-l", "-z", "--full-tree", &commit])
         .stdout(Stdio::piped())
@@ -373,6 +525,8 @@ pub struct Summary {
     pub converted: usize,
     pub skipped: usize,
     pub entries: usize,
+    /// Projects whose listing came from the listing cache.
+    pub cached: usize,
     pub secs: f64,
 }
 
@@ -383,6 +537,8 @@ pub struct Options<'a> {
     /// Store whose CAS receives converted (checked-out) content.
     pub store: &'a Path,
     pub jobs: usize,
+    /// Reuse listings of unchanged projects from `<store>/importcache`.
+    pub cache: bool,
 }
 
 pub fn import(o: &Options) -> Result<Summary> {
@@ -413,6 +569,8 @@ pub fn import(o: &Options) -> Result<Summary> {
         b.add_project(g.clone());
     }
     let cas = Cas::new(o.store.join("cas"));
+    let cache = if o.cache { Some(ListCache::new(o.store)?) } else { None };
+    let cached = AtomicUsize::new(0);
     let next = AtomicUsize::new(0);
     let times: Mutex<Vec<(f64, usize, String)>> = Mutex::new(Vec::new());
     let t_list = Instant::now();
@@ -423,7 +581,12 @@ pub fn import(o: &Options) -> Result<Summary> {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some((p, path, gitdir)) = todo.get(i) else { break };
                 let t = Instant::now();
-                let r = list_project(gitdir, &p.revision, i as u32, path, &cas);
+                let r = list_cached(gitdir, &p.revision, i as u32, path, &cas, cache.as_ref()).map(|(l, hit)| {
+                    if hit {
+                        cached.fetch_add(1, Ordering::Relaxed);
+                    }
+                    l
+                });
                 let n = r.as_ref().map(|l| l.entries.len()).unwrap_or(0);
                 times.lock().unwrap().push((t.elapsed().as_secs_f64(), n, path.clone()));
                 results.lock().unwrap()[i] = Some(r);
@@ -492,6 +655,7 @@ pub fn import(o: &Options) -> Result<Summary> {
         converted,
         skipped,
         entries: b.len(),
+        cached: cached.into_inner(),
         secs: t0.elapsed().as_secs_f64(),
     })
 }

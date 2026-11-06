@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use rfsd::{blobs::Blobs, fs, import, index::Index, shell};
 
 const USAGE: &str = "usage:
-  rfsd import --top <repo client> --manifest <resolved manifest.xml> --index <file> --store <dir> [-j N]
+  rfsd import --top <repo client> --manifest <resolved manifest.xml> --index <file> --store <dir> [-j N] [--no-cache]
   rfsd mount  --index <file> --store <dir> --upper <dir> --mnt <dir> [--state <dir>]
               [--uid N --gid N] [--strict-ro] [--no-passthrough] [--threads N]
   rfsd shell  --mnt <dir> --out <dir> [--src /rfs/src] [--cwd rel] -- cmd args...";
@@ -81,6 +81,7 @@ fn main() -> Result<()> {
             let index = PathBuf::from(a.req("--index")?);
             let store = PathBuf::from(a.req("--store")?);
             let jobs = a.opt("-j").map(|j| j.parse()).transpose()?.unwrap_or(32);
+            let cache = !a.flag("--no-cache");
             a.done()?;
             let s = import::import(&import::Options {
                 top: &top,
@@ -88,11 +89,13 @@ fn main() -> Result<()> {
                 index: &index,
                 store: &store,
                 jobs,
+                cache,
             })?;
             println!(
-                "rfsd import: {} projects ({} skipped), {} entries ({} converted by .gitattributes), {:.1} s -> {}",
+                "rfsd import: {} projects ({} skipped, {} unchanged from the listing cache), {} entries ({} converted by .gitattributes), {:.1} s -> {}",
                 s.projects,
                 s.skipped,
+                s.cached,
                 s.entries,
                 s.converted,
                 s.secs,

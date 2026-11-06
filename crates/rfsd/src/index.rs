@@ -59,7 +59,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn from_u8(v: u8) -> Kind {
+    pub(crate) fn from_u8(v: u8) -> Kind {
         match v {
             0 => Kind::File,
             1 => Kind::Dir,

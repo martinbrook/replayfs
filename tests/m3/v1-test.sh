@@ -93,6 +93,26 @@ diff <(listing "$REF") <(listing "$MNT") || fail "tree differs from a git checko
 [ "$(readlink "$MNT/proj/.git")" = "$C/.repo/projects/proj.git" ] || fail ".git symlink"
 [ "$(readlink "$MNT/.repo")" = "$C/.repo" ] || fail ".repo symlink"
 pass "tree identical to git checkouts ($(listing "$MNT" | wc -l) lines, incl. eol=crlf, ident, read-only copyfile)"
+# Listing cache: a re-import reuses unchanged projects and gives the same index.
+same_index() { python3 - "$1" "$2" <<'P'
+import sys
+a, b = (open(f, "rb").read() for f in sys.argv[1:])
+sys.exit(0 if len(a) == len(b) and a[:24] == b[:24] and a[32:] == b[32:] else 1)  # bytes 24..32: mtime
+P
+}
+imp() { "$RFSD" import --top "$C" --manifest "$WORK/manifest.xml" --store "$WORK/store" -j 4 --index "$@"; }
+imp "$WORK/index.b" | grep -q '3 unchanged from the listing cache' || fail "re-import did not use the listing cache"
+same_index "$WORK/index" "$WORK/index.b" || fail "cached re-import differs"
+imp "$WORK/index.c" --no-cache | grep -q '0 unchanged' || fail "--no-cache"
+same_index "$WORK/index" "$WORK/index.c" || fail "uncached re-import differs"
+mkdir -p "$WORK/s2"; echo new > "$WORK/s2/m.txt"; cp "$WORK/s/nested/n.txt" "$WORK/s2/"
+g=$C/.repo/projects/extra/lib/nested.git
+$G --git-dir="$g" --work-tree="$WORK/s2" add -A; $G --git-dir="$g" --work-tree="$WORK/s2" commit -q -m two
+imp "$WORK/index.d" | grep -q '2 unchanged' || fail "moved project not relisted"
+imp "$WORK/index.e" --no-cache >/dev/null
+same_index "$WORK/index.d" "$WORK/index.e" || fail "cached import after a commit differs from an uncached one"
+$G --git-dir="$g" update-ref refs/heads/main HEAD~1
+pass "listing cache: re-import reuses unchanged projects, same index as without it"
 
 echo "== 2. OID hash xattr"
 xhex() { python3 -c 'import os,sys; print(os.getxattr(sys.argv[1], "user.rfs.blake3").hex())' "$1"; }

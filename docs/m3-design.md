@@ -28,6 +28,15 @@ sudo rfsd mount --index /srv/rfs2/m3/index --store /srv/rfs2/work/m3 \
 sudo rfsd shell --mnt /rfs/mnt/aosp --out /srv/rfs2/m3/out -- bash
 ```
 
+Listing cache: `<store>/importcache/<key>` keeps each project's listing,
+keyed by BLAKE3 of the git version, commit, project path, `core.autocrlf`,
+`core.eol`, `filter.*` config and `info/attributes`, so a re-import after
+`repo sync` lists only projects that moved (`--no-cache` turns it off). A
+cold first import of AOSP 16 is disk-bound: ~310 s at `-j 8` after
+`drop_caches`, half tree objects and half blob headers (`ls-tree -l`) read
+at random from the HDD pool; frameworks/base lists in 21 s alone but 147 s
+among 8 jobs.
+
 Found while building (kernel 6.18, git 2.43):
 
 - `git cat-file --batch --filters` prints the blob's size in the header but
