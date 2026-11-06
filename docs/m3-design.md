@@ -97,6 +97,15 @@ Records made before M3 hold `/home/vgrade/aosp` paths and don't replay at
   s), Soong 345 s on top; 223,514 edges, rc 0. `changes.jsonl` empty: Soong,
   Kati, nsjail and all actions wrote nothing to the source tree. The CAS grew
   by 5.8 GB of the tree's 89 GiB.
-- **V4 (VM, about 6 h):** full-droid eBPF record on FUSE, cold and warm replay
-  (<= 7,080 s; also reported against run D 3,175 s and run K 1,432 s), share of
-  checks answered by `oid`, output hashes against run B.
+- **V4 (VM, passed 2026-11-06):** full-droid eBPF record on FUSE from an
+  empty `out/`: 21,053 s (+16.4% vs V3 plain), 223,503/223,514 cacheable (11
+  known uncacheable classes). Replay after `drop_caches` 1,923 s (target
+  7,080 s; run D 3,175 s), warm 671 s (run K 1,432 s). Cold 222,349 hits / 860
+  misses (737 NDK stub compiles whose recorded listing of
+  `out/soong/ndk/sysroot/usr/lib` differs: a safe miss, re-recorded), warm
+  223,147 / 62 (rustc/clippy cascade). 0 outputs of hit actions differ from
+  the record; 7 differ, all from missed openwrt/userdata image actions. No
+  source-tree writes. Against run B 46,706 outputs differ, mostly the build
+  date in aapt2's version string (`.flat`, APK `resources.pb`); not a replay
+  difference. All 73.3M source checks hit the hash cache filled by record, so
+  `oid` answered 0: a replay with the hash cache moved aside measures it.
