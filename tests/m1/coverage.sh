@@ -142,7 +142,8 @@ ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR="$OUT_DIR" ${JDK:+JAVA_HOM
       ${RFS_TRACER:+RFS_TRACER="$RFS_TRACER"} ${RFS_TRACED:+RFS_TRACED="$RFS_TRACED"}
       ${RFS_SEED_HASHCACHE:+RFS_SEED_HASHCACHE="$RFS_SEED_HASHCACHE"} \
       ${RFS_LOG_DIR:+RFS_LOG_DIR="$RFS_LOG_DIR"} \
-      ${RFS_COPY_BELOW:+RFS_COPY_BELOW="$RFS_COPY_BELOW"})
+      ${RFS_COPY_BELOW:+RFS_COPY_BELOW="$RFS_COPY_BELOW"} \
+      ${RFS_LAZY:+RFS_LAZY="$RFS_LAZY"})
 nj() { (cd "$TOP" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
 # See aosp-exit-test.sh: outputs of no-input edges survive cleans (A7).
 # keep.tar lives outside steps/ and is restored at start, so a run killed
@@ -324,6 +325,10 @@ for e in map(json.loads, open(sys.argv[1])):
   [ -s "$R/replay.diff" ] && fail "$(wc -l < "$R/replay.diff") of $REC recorded outputs differ after replay ($R/replay.diff)" \
     || pass "$REC recorded outputs bit-identical after replay"
 fi
+
+# AFTER_REPLAY: a command run after the replay checks, before the plain
+# build rewrites every output (M4 W2: disk use of lazy outputs).
+if [ -n "${AFTER_REPLAY:-}" ]; then bash -c "$AFTER_REPLAY" || fail "AFTER_REPLAY failed"; fi
 
 if [ "${PLAIN:-0}" = 1 ]; then
   echo "== 3. clean plain build"
