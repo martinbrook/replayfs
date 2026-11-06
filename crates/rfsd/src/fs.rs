@@ -231,6 +231,17 @@ fn lchown(p: &Path, uid: u32, gid: u32) -> io::Result<()> {
     std::os::unix::fs::lchown(p, Some(uid), Some(gid))
 }
 
+/// Clear suid/sgid after a content change (FUSE_HANDLE_KILLPRIV_V2: the
+/// kernel leaves it to the daemon, and rfsd's own writes run as root, which
+/// the kernel would not strip for).
+fn strip_suid(p: &Path) -> io::Result<()> {
+    let m = fs::symlink_metadata(p)?;
+    if m.is_file() && m.mode() & (libc::S_ISUID | libc::S_ISGID) != 0 {
+        fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m.mode() & 0o1777))?;
+    }
+    Ok(())
+}
+
 fn touch_dir(p: &Path) {
     let _ = fs::File::open(p).and_then(|f| f.set_modified(SystemTime::now()));
 }
@@ -957,12 +968,14 @@ impl RfsFs {
                 fs::remove_file(&up).map_err(err)?;
             }
         }
+        let ppath = cpath.parent().unwrap_or(Path::new("")).to_owned();
         if self.base_exists(parent, name) {
             self.whiteout(&cpath);
+            // Only a whiteout leaves the upper directory untouched; removing
+            // an upper entry already moved its mtime (E5).
+            self.ensure_upper_dir(&ppath).map_err(err)?;
+            touch_dir(&self.cfg.upper.join(&ppath));
         }
-        let ppath = cpath.parent().unwrap_or(Path::new("")).to_owned();
-        self.ensure_upper_dir(&ppath).map_err(err)?;
-        touch_dir(&self.cfg.upper.join(&ppath));
         self.forget_name(parent, name);
         Ok(())
     }
@@ -1028,6 +1041,10 @@ impl Filesystem for RfsFs {
             InitFlags::FUSE_CACHE_SYMLINKS,
             InitFlags::FUSE_PARALLEL_DIROPS,
             InitFlags::FUSE_ATOMIC_O_TRUNC,
+            // The kernel then skips its getxattr(security.capability) round
+            // trip on every truncate/write and leaves clearing suid/sgid to
+            // rfsd (open with O_TRUNC, setattr size: strip_suid).
+            InitFlags::FUSE_HANDLE_KILLPRIV_V2,
         ] {
             let _ = config.add_capabilities(f);
         }
@@ -1116,6 +1133,9 @@ impl Filesystem for RfsFs {
                     None => sys_open(&up, libc::O_WRONLY, 0)
                         .and_then(|f| f.set_len(sz))
                         .map_err(err)?,
+                }
+                if mode.is_none() {
+                    strip_suid(&up).map_err(err)?;
                 }
             }
             if atime.is_some() || mtime.is_some() {
@@ -1310,7 +1330,9 @@ impl Filesystem for RfsFs {
                 d.by_name.insert((newparent.0, newname.to_owned()), sino);
                 d.by_ino.insert(sino, (newparent.0, newname.to_owned()));
             }
-            touch_dir(&self.cfg.upper.join(spath.parent().unwrap_or(Path::new(""))));
+            if sbase {
+                touch_dir(&self.cfg.upper.join(spath.parent().unwrap_or(Path::new(""))));
+            }
             Ok(())
         })();
         match r {
@@ -1357,7 +1379,11 @@ impl Filesystem for RfsFs {
                     self.realize(&up, f & libc::O_TRUNC != 0).map_err(err)?;
                 }
                 let keep = f & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY);
-                return Ok((sys_open(&up, keep, 0).map_err(err)?, false, up, false));
+                let file = sys_open(&up, keep, 0).map_err(err)?;
+                if f & libc::O_TRUNC != 0 {
+                    strip_suid(&up).map_err(err)?;
+                }
+                return Ok((file, false, up, false));
             }
             match src {
                 Src::Upper(m) => {
@@ -1459,9 +1485,12 @@ impl Filesystem for RfsFs {
         }
     }
 
+    /// ENOSYS on the first call makes the kernel stop sending FLUSH, which
+    /// was a round trip on every close() (M4 W2: Ninja closes several
+    /// out/ files per edge). rfsd has no locks or write-back to flush.
     fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lock: LockOwner, reply: ReplyEmpty) {
         let _op = self.op(14);
-        reply.ok();
+        reply.error(Errno::ENOSYS);
     }
 
     fn release(
