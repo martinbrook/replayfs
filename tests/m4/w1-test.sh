@@ -153,6 +153,21 @@ python3 -c 'import os,sys,errno
 try: os.setxattr(sys.argv[1], "user.rfs.link", bytes(32)); sys.exit(1)
 except OSError as e: sys.exit(e.errno not in (errno.EPERM, errno.ENOENT))' "$F" || fail "link onto a non-empty file must fail"
 pass "append, O_TRUNC, truncate, O_RDWR, mmap, copy_file_range, write via hard link: real file, right bytes, no digest"
+# F3: upper file attrs are cached by the kernel; every change must show.
+key() { stat -c '%s %.9Y %.9Z %h' "$1"; }
+fresh "/rfs/src/out/f3.o"; [ "$(stat -c %s "$MNT/out/f3.o")" = "$(stat -c %s "$BLOB")" ] || fail "F3: size after lazy link"
+printf 'abcdefgh' > "$MNT/out/f3.txt"; K0=$(key "$MNT/out/f3.txt"); sleep 0.05
+python3 -c 'import sys,mmap; f=open(sys.argv[1],"r+b"); m=mmap.mmap(f.fileno(),0); m[0:3]=b"XYZ"; m.flush(); m.close(); f.close()' "$MNT/out/f3.txt"
+[ "$(key "$MNT/out/f3.txt")" != "$K0" ] && [ "$(cat "$MNT/out/f3.txt")" = XYZdefgh ] || fail "F3: mmap write not visible in stat"
+K0=$(key "$MNT/out/f3.txt"); sleep 0.05; printf 'Q' | dd of="$MNT/out/f3.txt" bs=1 seek=7 conv=notrunc status=none
+[ "$(key "$MNT/out/f3.txt")" != "$K0" ] || fail "F3: write not visible in stat"
+K0=$(key "$MNT/out/f3.txt"); sleep 0.05
+python3 -c 'import sys,mmap,os,time; f=open(sys.argv[1],"r+b"); m=mmap.mmap(f.fileno(),0); f.close(); time.sleep(0.05); m[0:1]=b"W"; m.flush(); m.close()' "$MNT/out/f3.txt"
+[ "$(key "$MNT/out/f3.txt")" != "$K0" ] && [ "$(head -c1 "$MNT/out/f3.txt")" = W ] || fail "F3: write through an mmap kept after close not visible"
+ln "$MNT/out/f3.txt" "$MNT/out/f3.hl"; [ "$(stat -c %h "$MNT/out/f3.txt")" = 2 ] || fail "F3: nlink after ln"
+echo more >> "$MNT/out/f3.hl"; [ "$(stat -c %s "$MNT/out/f3.txt")" = "$(stat -c %s "$MNT/out/f3.hl")" ] || fail "F3: size via other hard link"
+rm "$MNT/out/f3.hl"; [ "$(stat -c %h "$MNT/out/f3.txt")" = 1 ] || fail "F3: nlink after unlink"
+pass "F3: attr cache shows lazy link size, write, mmap write (also after close), hard link changes"
 
 echo "== 4. FIFO, remount, fallback"
 mkfifo "$MNT/out/.ninja_fifo"; [ -p "$MNT/out/.ninja_fifo" ] || fail mkfifo

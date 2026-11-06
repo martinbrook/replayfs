@@ -80,10 +80,9 @@ pub struct Config {
     pub out_cas: Option<rfs_store::cas::Cas>,
     /// Also log changes under `out/` to the change log (off by default).
     pub log_out: bool,
-    /// Attr TTL of upper non-directories (default 0). Experimental (M4 W2,
-    /// design F3): a write through an mmap of a passthrough file changes
-    /// mtime behind the kernel's cached attrs for up to this long.
-    pub file_ttl: Duration,
+    /// Serve upper files with attr TTL 0, as M3 did (M4 caches them with
+    /// explicit invalidation, design F3).
+    pub no_file_attr_cache: bool,
 }
 
 #[derive(Clone)]
@@ -103,6 +102,8 @@ struct Dyn {
 
 struct Open {
     ino: u64,
+    /// Opened with write access: counted in `writers`.
+    writer: bool,
     file: File,
     /// A CAS blob of a base file (read-only).
     base: bool,
@@ -130,6 +131,9 @@ pub struct RfsFs {
     backings: Mutex<HashMap<u64, (bool, Weak<BackingId>)>>,
     stats: Arc<OpStats>,
     unlogged: AtomicU64,
+    /// Open writable handles per inode (F3: their attrs are not cached).
+    writers: Mutex<HashMap<u64, u32>>,
+    notifier: Arc<std::sync::OnceLock<fuser::Notifier>>,
 }
 
 impl Drop for RfsFs {
@@ -389,6 +393,8 @@ impl RfsFs {
             backings: Mutex::new(HashMap::new()),
             stats,
             unlogged: AtomicU64::new(0),
+            writers: Mutex::new(HashMap::new()),
+            notifier: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -578,7 +584,19 @@ impl RfsFs {
             // mount, after which the kernel drops them itself (E3). Upper
             // files stay uncached: passthrough writes change them.
             Src::Upper(m) if m.is_dir() => (Self::upper_attr(ino, m), BASE_TTL),
-            Src::Upper(m) => (Self::upper_attr(ino, m), self.cfg.file_ttl),
+            // Upper files (M4 design F3): cached like the base, except
+            // while a writable handle is open (a write through a shared
+            // mmap changes mtime without telling the kernel; release
+            // invalidates) and with hard links (rfsd gives each name its own
+            // inode number, so a change through one name would leave the
+            // other's cached attrs stale). Changes made through the mount
+            // update or drop the kernel's copy; changes rfsd makes itself
+            // (lazy link, realize) are followed by an invalidation.
+            Src::Upper(m) => {
+                let cache =
+                    !self.cfg.no_file_attr_cache && m.nlink() == 1 && !self.writers.lock().unwrap().contains_key(&ino);
+                (Self::upper_attr(ino, m), if cache { BASE_TTL } else { ZERO })
+            }
         }
     }
 
@@ -594,6 +612,23 @@ impl RfsFs {
         let mut j = self.journal.lock().unwrap();
         let _ = j.write_all(&rec);
         let _ = j.sync_data();
+    }
+
+    /// Where main() puts the session's notifier once mounted.
+    pub fn notifier_slot(&self) -> Arc<std::sync::OnceLock<fuser::Notifier>> {
+        self.notifier.clone()
+    }
+
+    /// Drop the kernel's cached attributes of `ino` (offset -1: attrs only,
+    /// no page cache), after a change the kernel did not see.
+    fn inval(&self, ino: u64) {
+        if let Some(n) = self.notifier.get() {
+            let _ = n.inval_inode(INodeNo(ino), -1, 0);
+        }
+    }
+
+    fn add_writer(&self, ino: u64) {
+        *self.writers.lock().unwrap().entry(ino).or_insert(0) += 1;
     }
 
     fn op(&self, i: usize) -> OpGuard<'_> {
@@ -785,7 +820,9 @@ impl RfsFs {
         // name of rfs-exec) with a stale xattr, which realize/link handle.
         sys_open(&up, libc::O_WRONLY, 0)
             .and_then(|f| f.set_len(size))
-            .map_err(err)
+            .map_err(err)?;
+        self.inval(ino);
+        Ok(())
     }
 
     /// CAS digest of base file `i`'s checked-out content: the Git blob, or
@@ -1356,8 +1393,10 @@ impl Filesystem for RfsFs {
             self.copy_up(req, &spath, &ssrc)?;
             let up = self.cfg.upper.join(&cpath);
             fs::hard_link(self.cfg.upper.join(&spath), &up).map_err(err)?;
-            let ino = self.created(newparent.0, newname, &cpath, false);
-            Ok((ino, Src::Upper(fs::symlink_metadata(&up).map_err(err)?)))
+            let new = self.created(newparent.0, newname, &cpath, false);
+            // The source's nlink changed: from now on neither name is cached.
+            self.inval(ino.0);
+            Ok((new, Src::Upper(fs::symlink_metadata(&up).map_err(err)?)))
         })();
         match r {
             Ok((ino, src)) => self.reply_entry(reply, ino, &src),
@@ -1410,6 +1449,12 @@ impl Filesystem for RfsFs {
         match r {
             Ok((file, base, bpath, keep)) => {
                 let fh = self.new_fh();
+                if write {
+                    // Before the reply: from here on attrs are served
+                    // uncached, and what the kernel held is dropped.
+                    self.add_writer(ino.0);
+                    self.inval(ino.0);
+                }
                 let b = self.backing(ino.0, base, &bpath, |f| reply.open_backing(f));
                 let flags = if keep && b.is_none() {
                     FopenFlags::FOPEN_KEEP_CACHE
@@ -1420,6 +1465,7 @@ impl Filesystem for RfsFs {
                     fh,
                     Open {
                         ino: ino.0,
+                        writer: write,
                         file,
                         base,
                         _backing: b.clone(),
@@ -1504,7 +1550,24 @@ impl Filesystem for RfsFs {
         reply: ReplyEmpty,
     ) {
         let _op = self.op(15);
-        self.files.lock().unwrap().remove(&fh.0);
+        let o = self.files.lock().unwrap().remove(&fh.0);
+        if let Some(o) = o.filter(|o| o.writer) {
+            let last = {
+                let mut w = self.writers.lock().unwrap();
+                let n = w.get_mut(&o.ino).map(|n| {
+                    *n -= 1;
+                    *n
+                });
+                if n == Some(0) {
+                    w.remove(&o.ino);
+                }
+                n == Some(0)
+            };
+            if last {
+                // Writes through a shared mmap may have moved mtime.
+                self.inval(o.ino);
+            }
+        }
         reply.ok();
     }
 
@@ -1703,11 +1766,16 @@ impl Filesystem for RfsFs {
         match r {
             Ok((ino, file, m, up)) => {
                 let fh = self.new_fh();
+                let writer = flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0;
+                if writer {
+                    self.add_writer(ino);
+                }
                 let b = self.backing(ino, false, &up, |f| reply.open_backing(f));
                 self.files.lock().unwrap().insert(
                     fh,
                     Open {
                         ino,
+                        writer,
                         file,
                         base: false,
                         _backing: b.clone(),

@@ -11,7 +11,7 @@ const USAGE: &str = "usage:
               [--uid N --gid N] [--strict-ro] [--no-passthrough] [--threads N]
               [--out-store <dir>]   (M4: store whose CAS holds lazy outputs' blobs)
               [--log-out]           (also log changes under out/ to changes.jsonl)
-              [--file-attr-ttl-ms N] (attr TTL of upper files; default 0, experimental)
+              [--no-file-attr-cache] (upper file attrs with TTL 0, as M3)
   rfsd shell  --mnt <dir> [--out <dir>] [--src /rfs/src] [--cwd rel] -- cmd args...";
 
 struct Args(Vec<String>);
@@ -130,9 +130,7 @@ fn main() -> Result<()> {
             let out_store = a.opt("--out-store").map(PathBuf::from);
             let strict_ro = a.flag("--strict-ro");
             let log_out = a.flag("--log-out");
-            let file_ttl = std::time::Duration::from_millis(
-                a.opt("--file-attr-ttl-ms").map(|v| v.parse()).transpose()?.unwrap_or(0),
-            );
+            let no_file_attr_cache = a.flag("--no-file-attr-cache");
             let no_passthrough = a.flag("--no-passthrough");
             let threads = a.opt("--threads").map(|v| v.parse()).transpose()?.unwrap_or(32);
             a.done()?;
@@ -156,7 +154,7 @@ fn main() -> Result<()> {
                     strict_ro,
                     no_passthrough,
                     log_out,
-                    file_ttl,
+                    no_file_attr_cache,
                     out_cas: out_store.map(|s| rfs_store::cas::Cas::new(s.join("cas"))),
                 },
             )?;
@@ -172,7 +170,10 @@ fn main() -> Result<()> {
             cfg.n_threads = Some(threads);
             cfg.clone_fd = true;
             eprintln!("rfsd: serving {} at {}", index.display(), mnt.display());
-            fuser::mount(fsys, &mnt, &cfg)?;
+            let slot = fsys.notifier_slot();
+            let session = fuser::Session::new(fsys, &mnt, &cfg)?;
+            let _ = slot.set(session.notifier());
+            session.run()?;
             let s = rfsd::blobs::stats();
             eprintln!(
                 "rfsd: unmounted; fetched {} blobs ({} bytes), {} hashed only",
