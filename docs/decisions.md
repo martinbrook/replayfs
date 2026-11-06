@@ -67,6 +67,16 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d11"></a>
+
+## D11. M4: lazy outputs in rfsd's upper layer (L1-L6), W4 included
+
+**Milestone:** M4. **Decided:** 2026-11-06 by martin.
+
+`out/` moves into rfsd's upper layer (ends D8); replayed outputs are lazy files (sparse placeholder + `trusted.rfs.blob`, reads served from the CAS blob, checks answered from the digest, any write makes the file real; depfiles still byte-copied). Plan deviations M4-C1 (only the upper layer in tmpfs, store on HDD) and M4-C2 (no keep-old-mtime) accepted. Validation W1-W4 including the overnight full-droid plain build with `out/` in rfsd (W4). See [m4-design.md](m4-design.md).
+
+**Replay-divergence risk:** design F1-F9; the main one is a write that bypasses rfsd and leaves a stale digest (F2), guarded by realizing on every write open/truncate before the reply and tested by W1.
+
 <a id="d10"></a>
 
 ## D10. M3: index format, fetch source and `.git` (C2-C4)

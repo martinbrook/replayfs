@@ -1,6 +1,6 @@
 # M4: lazy outputs, design and validation
 
-Status (2026-11-06): design proposed; L1-L6 built, W1 passes in the cloud
+Status (2026-11-06): design approved (D11, W4 included); L1-L6 built, W1 passes in the cloud
 (`sudo tests/m4/w1-test.sh`, also with `RFSD_ARGS=--no-passthrough`); VM runs
 not started. Milestone tag:
 **M4**. The P4 resume test (SourceFS comparison) is folded in.
