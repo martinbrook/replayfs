@@ -1,9 +1,10 @@
 # M3: FUSE virtual checkout, design and validation
 
-Status (2026-11-03): V1 implemented and passing in the cloud container
-(kernel 6.18). The design is up for martin's review
-([design doc](https://claude.ai/artifact/PhLiPCjjLeTsetbS6WAPWy)); V2 to V4 need
-the build VM. Milestone tag: **M3**.
+Status (2026-11-06): V1 to V4 pass (V1 in the cloud, V2 to V4 on the build
+VM, results in section 4); the checkout target is met by incremental import
+(D9). C2 to C4 await martin's review
+([design doc](https://claude.ai/artifact/PhLiPCjjLeTsetbS6WAPWy)). Milestone
+tag: **M3**.
 
 Exit criteria (plan section 4): `repo init` + checkout in < 2 min; a full
 normal build on replayfs within 10% of native (native plain build 16,763 s, M2
@@ -35,7 +36,9 @@ keyed by BLAKE3 of the git version, commit, project path, `core.autocrlf`,
 cold first import of AOSP 16 is disk-bound: ~310 s at `-j 8` after
 `drop_caches`, half tree objects and half blob headers (`ls-tree -l`) read
 at random from the HDD pool; frameworks/base lists in 21 s alone but 147 s
-among 8 jobs.
+among 8 jobs. With the cache (D9): a re-import of all 1,011 unchanged projects
+takes 6.2 s (6.8 s with cache files and refs evicted), byte-identical to an
+uncached index; 181 MB of cache.
 
 Found while building (kernel 6.18, git 2.43):
 
