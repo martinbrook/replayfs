@@ -5,7 +5,8 @@
 #     RFS_LAZY=1: every step passes (outputs bit-identical to plain builds,
 #     read through the mount), replays link outputs lazily
 #  2. a clean lazy rebuild with an empty hash cache: all hits, out/ checks
-#     answered by rfsd (oid), the upper layer holds ~no data blocks
+#     answered by rfsd (oid), the upper layer holds ~no data blocks;
+#     again with Ninja patch 0002 (lock file + depfile handoff in /dev/shm)
 #  3. one lazy output: content and size = blob, st_blocks reported (F4);
 #     chmod/touch/rename/hard link keep it lazy; every write path makes it
 #     real with the right bytes and drops the digest (F2)
@@ -97,6 +98,31 @@ P
 NL=$(count_lazy)
 [ "$NL" -gt 0 ] || fail "no lazy placeholders in the upper layer"
 pass "all hits, out/ checks from rfsd xattrs (0 bytes hashed), $NL lazy placeholders"
+
+echo "== 2b. Ninja patch 0002: lock file and replayed depfiles off out/"
+# deps per target, order-independent (the log is in build order)
+depsof() { sh_ bash -c "$NINJA -C /rfs/src/out/build -t deps" | sed 's/, deps mtime [0-9]*//' |
+  python3 -c 'import sys; print("\n".join(sorted(b.strip() for b in sys.stdin.read().split("\n\n") if b.strip())))'; }
+D0=$(depsof); [ -n "$D0" ] || fail "no deps recorded"
+HD=/dev/shm/rfs-w1-handoff; LD=/dev/shm/rfs-w1-lock; LK=$LD/.ninja_lock
+rm -rf "$HD" "$LD"; mkdir -p "$HD" "$LD"; touch -d @1 "$LD"   # Ninja deletes the lock at exit; the dir mtime shows it was there
+M=$(wc -l < "$STORE/log/exec.jsonl")
+sh_ RFS_STORE="$STORE" RFS_ROOT=/rfs/src/proj:/rfs/src/out/build bash -c \
+  "rm -rf /rfs/src/out/build && cmake -S /rfs/src/proj -B /rfs/src/out/build -G Ninja -DCMAKE_MAKE_PROGRAM=$NINJA >/dev/null &&
+   rm -f /rfs/src/out/build/.ninja_lock &&
+   NINJA_LOCK_FILE=$LK NINJA_DEPFILE_DIR=$HD NINJA_ACTION_WRAPPER=$ROOT/target/release/rfs-exec $NINJA -C /rfs/src/out/build >/dev/null"
+tail -n +$((M + 1)) "$STORE/log/exec.jsonl" | python3 -c '
+import json, sys
+es = [json.loads(l) for l in sys.stdin]
+h = sum(e["prof"].get("handoff", 0) for e in es); print(f"{h} depfiles handed over")
+assert es and all(e["result"] == "hit" for e in es) and h > 0' || fail "handoff rebuild"
+[ "$(stat -c %Y "$LD")" != 1 ] && [ ! -e "$MNT/out/build/.ninja_lock" ] || fail "lock file not moved"
+[ -z "$(ls -A "$HD")" ] || fail "handoff dir not emptied: $(ls "$HD")"
+find "$MNT/out/build" -name '*.d' | grep -q . && fail "depfile left in out/: $(find "$MNT/out/build" -name '*.d')"
+D1=$(depsof); [ "$D1" = "$D0" ] || { diff <(echo "$D0") <(echo "$D1") >&2; fail "deps differ with handoff"; }
+sh_ bash -c "$NINJA -C /rfs/src/out/build" | grep -q "no work to do" || fail "rebuild after handoff not a no-op"
+rm -rf "$HD" "$LD"
+pass "NINJA_LOCK_FILE and NINJA_DEPFILE_DIR: all hits, same deps, no-op after, nothing left in out/"
 
 echo "== 3. one lazy output"
 O=$(cd "$UP" && find out/build -name '*.o' -size +0 | head -1)

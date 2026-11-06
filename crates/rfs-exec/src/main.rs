@@ -2,7 +2,7 @@
 //! (plan section 3.4).
 //!
 //! ```text
-//! rfs-exec [--rule R] [--out P]... [--depfile D] [--console] -- argv...
+//! rfs-exec [--rule R] [--out P]... [--depfile D] [--depfile-handoff H] [--console] -- argv...
 //! ```
 //!
 //! 1. Compute `key0` from argv, cwd, the allowlisted environment and the
@@ -71,6 +71,9 @@ struct Args {
     rule: Option<String>,
     outs: Vec<PathBuf>,
     depfile: Option<PathBuf>,
+    /// Patched Ninja (NINJA_DEPFILE_DIR): on a replay hit, write the depfile
+    /// here (a real FS) instead of into out/; Ninja reads it from here.
+    depfile_handoff: Option<PathBuf>,
     console: bool,
     argv: Vec<OsString>,
 }
@@ -87,6 +90,7 @@ fn parse_args() -> Result<Args> {
             Some("--rule") => a.rule = Some(val()?.to_string_lossy().into_owned()),
             Some("--out") => a.outs.push(val()?.into()),
             Some("--depfile") => a.depfile = Some(val()?.into()),
+            Some("--depfile-handoff") => a.depfile_handoff = Some(val()?.into()),
             Some("--console") => a.console = true,
             Some("--") => {
                 a.argv = it.collect();
@@ -96,7 +100,7 @@ fn parse_args() -> Result<Args> {
         }
     }
     if a.argv.is_empty() {
-        bail!("usage: rfs-exec [--rule R] [--out P]... [--depfile D] [--console] -- argv...");
+        bail!("usage: rfs-exec [--rule R] [--out P]... [--depfile D] [--depfile-handoff H] [--console] -- argv...");
     }
     Ok(a)
 }
@@ -177,6 +181,7 @@ struct Prof {
     copied: u64,
     /// M4: outputs linked lazily on rfsd (no data written, not seeded).
     lazy: u64,
+    handoff: u64,
     seed_us: u64,
     seeded: u64,
 }
@@ -205,6 +210,7 @@ impl Prof {
             "files": self.files,
             "copied": self.copied,
             "lazy": self.lazy,
+            "handoff": self.handoff,
             "seed_us": self.seed_us,
             "seeded": self.seeded,
         })
@@ -450,7 +456,7 @@ impl Ctx {
         let t = Instant::now();
         let seed = std::env::var_os("RFS_SEED_HASHCACHE").is_none_or(|v| v != "0");
         let mut seeds: Vec<(&Path, &Digest)> = Vec::new();
-        let (mut files, mut copied, mut lazy) = (0, 0, 0);
+        let (mut files, mut copied, mut lazy, mut handoff) = (0, 0, 0, 0);
         let lazy_ok = std::env::var_os("RFS_LAZY").is_some_and(|v| v == "1");
         let mut on_fuse: BTreeMap<PathBuf, bool> = BTreeMap::new();
         let umask = unsafe {
@@ -472,6 +478,17 @@ impl Ctx {
                 Output::Dir => fs::create_dir_all(p)?,
                 Output::File { blob, exec } => {
                     let is_dep = depfile.as_deref() == Some(p.as_path());
+                    if is_dep {
+                        if let Some(h) = &self.args.depfile_handoff {
+                            // Ninja reads the handoff copy, then deletes the
+                            // out/ path as usual; nothing is written to out/.
+                            fs::write(h, self.store.cas.read(blob)?)
+                                .with_context(|| format!("handing over {}", h.display()))?;
+                            files += 1;
+                            handoff += 1;
+                            continue;
+                        }
+                    }
                     // Depfiles stay byte-copied (L6): Ninja reads each one
                     // on its single thread, so it must be in page cache.
                     let dir = p.parent().unwrap_or(Path::new("/")).to_path_buf();
@@ -513,6 +530,7 @@ impl Ctx {
         p.files = files;
         p.copied = copied;
         p.lazy = lazy;
+        p.handoff = handoff;
         // Seed only after every write is in its final place: a later write
         // of the same record (a delete, a rename over it) would change the
         // file's stat anyway, but this keeps the rule simple.

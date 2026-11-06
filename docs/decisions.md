@@ -67,6 +67,22 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d12"></a>
+
+## D12. M4: Ninja patch 0002, lock file and replayed depfiles off `out/`
+
+**Milestone:** M4. **Decided:** 2026-11-06 by martin (over "keep as is, measure full droid" and "pause lazy outputs").
+
+W2 showed Ninja's single thread making ~7 FUSE requests per edge once `out/` is in rfsd (~9 ms per edge on the VM vs ~0.4 ms native). `third_party/ninja/0002-*.patch` adds two opt-in variables:
+- `NINJA_LOCK_FILE`: path of the lock file Ninja rewrites before each edge to read the filesystem clock (upstream: `<builddir>/.ninja_lock`), e.g. in `/dev/shm`.
+- `NINJA_DEPFILE_DIR`: for `deps = gcc` edges Ninja passes `--depfile-handoff <dir>/<pid>.<n>.d` to the wrapper. On a replay hit rfs-exec writes the depfile there instead of into `out/`; Ninja reads and deletes the handoff file, and still deletes the `out/` path as usual. On a miss nothing changes (the action writes the depfile into `out/`).
+
+**Replay-divergence risks:**
+- The deps log is built from the handoff copy: same blob as the `out/` depfile would be, so the same deps. W1 2b checks `ninja -t deps` is identical and the next build is a no-op.
+- A stale handoff file (same Ninja pid and sequence number from an earlier crashed run) would be read in place of the real depfile. Handoff names include Ninja's pid; use a fresh directory per build (coverage.sh creates it).
+- The edge start time now comes from the lock file's filesystem clock. If that filesystem's timestamps are finer than `out/`'s, an output could look older than its command start and rebuild next time: slower, not wrong. tmpfs and XFS both have ns timestamps.
+- `-d keepdepfile` users see no depfile in `out/` on replayed edges.
+
 <a id="d11"></a>
 
 ## D11. M4: lazy outputs in rfsd's upper layer (L1-L6), W4 included

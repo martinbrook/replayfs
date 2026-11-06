@@ -34,6 +34,8 @@
 #   SKIP_SOONG=1  reuse the Ninja files from a previous run
 #   OUT_DIR  build output dir, relative to TOP (default out); another name
 #            keeps an existing out/ untouched
+#   NINJA_LOCK_FILE, NINJA_DEPFILE_DIR  passed to Ninja (patch 0002, M4):
+#            move .ninja_lock and replayed depfiles off out/, e.g. /dev/shm
 #   MIN_PCT  pass threshold (default 95)
 #   JOBS     ninja -j (default 4: JVM actions plus the ~8 GB Ninja graph
 #            overrun 15 GB of RAM at -j8)
@@ -143,7 +145,10 @@ ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR="$OUT_DIR" ${JDK:+JAVA_HOM
       ${RFS_SEED_HASHCACHE:+RFS_SEED_HASHCACHE="$RFS_SEED_HASHCACHE"} \
       ${RFS_LOG_DIR:+RFS_LOG_DIR="$RFS_LOG_DIR"} \
       ${RFS_COPY_BELOW:+RFS_COPY_BELOW="$RFS_COPY_BELOW"} \
-      ${RFS_LAZY:+RFS_LAZY="$RFS_LAZY"})
+      ${RFS_LAZY:+RFS_LAZY="$RFS_LAZY"} \
+      ${NINJA_LOCK_FILE:+NINJA_LOCK_FILE="$NINJA_LOCK_FILE"} \
+      ${NINJA_DEPFILE_DIR:+NINJA_DEPFILE_DIR="$NINJA_DEPFILE_DIR"})
+[ -z "${NINJA_DEPFILE_DIR:-}" ] || mkdir -p "$NINJA_DEPFILE_DIR"
 nj() { (cd "$TOP" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
 # See aosp-exit-test.sh: outputs of no-input edges survive cleans (A7).
 # keep.tar lives outside steps/ and is restored at start, so a run killed

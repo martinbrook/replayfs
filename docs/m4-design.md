@@ -1,8 +1,9 @@
 # M4: lazy outputs, design and validation
 
 Status (2026-11-06): design approved (D11, W4 included); L1-L6 built, W1 passes in the cloud
-(`sudo tests/m4/w1-test.sh`, also with `RFSD_ARGS=--no-passthrough`); VM runs
-not started. Milestone tag:
+(`sudo tests/m4/w1-test.sh`, also with `RFSD_ARGS=--no-passthrough`). W2 libbase:
+outputs = V2, replay 90 s vs 80 s, the gap is Ninja's per-edge FUSE requests;
+Ninja patch 0002 (D12) built, W1 passes with it, VM rerun pending. Milestone tag:
 **M4**. The P4 resume test (SourceFS comparison) is folded in.
 
 Exit criteria (plan section 4): a full-replay AOSP build materializes only the
@@ -31,7 +32,7 @@ copied unless something writes to the file.
 | L3 | Link protocol through the mount | rfs-exec: `open(tmp, O_CREAT\|O_EXCL)`, `fsetxattr(fd, "user.rfs.link", digest)`, `fchmod`, `rename(tmp, dest)`. rfsd accepts the link only on an empty file whose blob is in the CAS. Every step goes through FUSE, so the kernel's caches stay coherent by construction (no out-of-band notify). About 5 requests per output; a batched socket request is the fallback if the profile says so. Without rfsd (real `out/`), rfs-exec materializes as today. |
 | L4 | Input checks of lazy files from the xattr | `user.rfs.blake3` on a lazy file returns its digest, like a source file's OID answer. No hashing and no hash-cache seeding for lazy outputs (D7 seeding stays for real files). |
 | L5 | Any write makes it real | `open` with write access or `O_TRUNC`, `truncate`, and `fallocate` convert the file before rfsd replies: `O_TRUNC` -> empty real file, otherwise copy-up (reflink from the CAS when on the same XFS, else copy), then the xattr is dropped. `chmod`, `utimens`, `rename`, `link`, `unlink` keep it lazy. `touch(1)` opens for write first, so it realizes the file (one copy, correct). |
-| L6 | Depfiles stay byte-copied | Ninja reads each depfile serially, then deletes it; the PR #9 fix (copy it so it is in page cache) stays. |
+| L6 | Depfiles stay byte-copied | Ninja reads each depfile serially, then deletes it; the PR #9 fix (copy it so it is in page cache) stays. With Ninja patch 0002 (D12, `NINJA_DEPFILE_DIR`) a replayed depfile is handed to Ninja in a real directory and never written to `out/`; `NINJA_LOCK_FILE` moves Ninja's per-edge `.ninja_lock` rewrite off `out/` too. |
 
 What the M4 run measures (exit criterion): the upper layer (the `out/` working
 set: placeholders, Soong's outputs, missed actions' outputs) in **tmpfs**, the
@@ -64,6 +65,7 @@ startup (175 s) and input checks stay.
 | F7 | Kernel allows one passthrough backing per inode | Opening a lazy file for write while another process reads it fails with EIO (loud). Same as M3 for sources; more likely in `out/`. Counted in the logs. |
 | F8 | Moving `out/` under FUSE changes what actions observe (`st_dev`, `st_ino`, listing order, `/proc/self/mountinfo`) | Observations don't include `dev`/`ino`; listings are hashed sorted. mountinfo: one mount fewer than M3 (no `out/` bind); actions that read it are already uncacheable or recorded. W2 compares outputs with V2 and plain. |
 | F9 | Upper in tmpfs is lost on reboot | Same as `rm -rf out/`: Ninja's log is in `out/` too, so the next build rebuilds or replays everything. |
+| F10 | Ninja patch 0002 (D12): deps from the handoff copy; edge start time from the lock file's clock | Same blob as the `out/` depfile; W1 2b checks `ninja -t deps` unchanged and a no-op rebuild. A coarser `out/` clock could only cause a rebuild, not a wrong output. |
 
 ## 4. P4: resume after a killed build
 

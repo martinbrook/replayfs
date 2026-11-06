@@ -1,0 +1,126 @@
+From 2762de11cbff520d9c1f162b80b19084b1ef908f Mon Sep 17 00:00:00 2001
+From: replayfs <replayfs@localhost>
+Date: Fri, 6 Nov 2026 23:02:08 +0000
+Subject: [PATCH] Add NINJA_LOCK_FILE and NINJA_DEPFILE_DIR for replayfs
+
+Keeps Ninja's per-edge bookkeeping (lock file rewrite, gcc depfile read) off the build tree's filesystem, e.g. a FUSE out/.
+---
+ src/build.cc               | 39 ++++++++++++++++++++++++++++++--------
+ src/graph.h                |  3 +++
+ src/real_command_runner.cc | 15 +++++++++++++++
+ 3 files changed, 49 insertions(+), 8 deletions(-)
+
+diff --git a/src/build.cc b/src/build.cc
+index 7ad0811..5b9d145 100644
+--- a/src/build.cc
++++ b/src/build.cc
+@@ -19,6 +19,7 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <unistd.h>
+ 
+ #include <functional>
+ #include <unordered_set>
+@@ -616,6 +617,11 @@ Builder::Builder(State* state, const BuildConfig& config, BuildLog* build_log,
+   string build_dir = state_->bindings_.LookupVariable("builddir");
+   if (!build_dir.empty())
+     lock_file_path_ = build_dir + "/" + lock_file_path_;
++  // replayfs: the lock file is rewritten before every edge to read the
++  // filesystem clock; NINJA_LOCK_FILE moves it (e.g. off a FUSE build tree).
++  if (const char* lock = getenv("NINJA_LOCK_FILE"))
++    if (*lock)
++      lock_file_path_ = lock;
+   status_->SetExplanations(explanations_.get());
+ }
+ 
+@@ -1009,14 +1015,31 @@ bool Builder::ExtractDeps(CommandRunner::Result* result,
+ 
+     // Read depfile content.  Treat a missing depfile as empty.
+     string content;
+-    switch (disk_interface_->ReadFile(depfile, &content, err)) {
+-    case DiskInterface::Okay:
+-      break;
+-    case DiskInterface::NotFound:
+-      err->clear();
+-      break;
+-    case DiskInterface::OtherError:
+-      return false;
++    // replayfs: a depfile the wrapper handed over (NINJA_DEPFILE_DIR) takes
++    // the place of the one in the build tree; the tree's copy, if any, is
++    // still deleted below as usual.
++    bool handed_over = false;
++    if (!result->edge->depfile_handoff_.empty()) {
++      string handoff = result->edge->depfile_handoff_;
++      result->edge->depfile_handoff_.clear();
++      if (disk_interface_->ReadFile(handoff, &content, err) ==
++          DiskInterface::Okay) {
++        handed_over = true;
++        unlink(handoff.c_str());
++      } else {
++        err->clear();
++      }
++    }
++    if (!handed_over) {
++      switch (disk_interface_->ReadFile(depfile, &content, err)) {
++      case DiskInterface::Okay:
++        break;
++      case DiskInterface::NotFound:
++        err->clear();
++        break;
++      case DiskInterface::OtherError:
++        return false;
++      }
+     }
+     if (content.empty())
+       return true;
+diff --git a/src/graph.h b/src/graph.h
+index d98f1f9..d69bcd6 100644
+--- a/src/graph.h
++++ b/src/graph.h
+@@ -195,6 +195,9 @@ struct Edge {
+ 
+   /// Like GetBinding("depfile"), but without shell escaping.
+   std::string GetUnescapedDepfile() const;
++  /// replayfs: where the action wrapper may hand over this edge's depfile
++  /// instead of writing it into the build tree (NINJA_DEPFILE_DIR).
++  std::string depfile_handoff_;
+   /// Like GetBinding("dyndep"), but without shell escaping.
+   std::string GetUnescapedDyndep() const;
+   /// Like GetBinding("rspfile"), but without shell escaping.
+diff --git a/src/real_command_runner.cc b/src/real_command_runner.cc
+index 26c12b8..a9febe6 100644
+--- a/src/real_command_runner.cc
++++ b/src/real_command_runner.cc
+@@ -18,6 +18,9 @@
+ #include "subprocess.h"
+ 
+ #include <stdlib.h>
++#include <unistd.h>
++
++#include <string>
+ 
+ struct RealCommandRunner : public CommandRunner {
+   explicit RealCommandRunner(const BuildConfig& config,
+@@ -108,6 +111,18 @@ bool RealCommandRunner::StartCommand(Edge* edge) {
+     if (!depfile.empty()) {
+       wrapper.push_back("--depfile");
+       wrapper.push_back(depfile);
++      // deps=gcc: Ninja reads the depfile once and deletes it, so the
++      // wrapper may hand it over in NINJA_DEPFILE_DIR instead (replayfs M4:
++      // keeps the build tree's filesystem out of Ninja's single thread).
++      const char* handoff_dir = getenv("NINJA_DEPFILE_DIR");
++      if (handoff_dir && *handoff_dir && edge->GetBinding("deps") == "gcc") {
++        static unsigned long seq = 0;
++        edge->depfile_handoff_ = std::string(handoff_dir) + "/" +
++                                 std::to_string(getpid()) + "." +
++                                 std::to_string(++seq) + ".d";
++        wrapper.push_back("--depfile-handoff");
++        wrapper.push_back(edge->depfile_handoff_);
++      }
+     }
+     if (edge->use_console())
+       wrapper.push_back("--console");
+-- 
+2.43.0
+
