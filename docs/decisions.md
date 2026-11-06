@@ -67,7 +67,17 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
-<a id="d8"></a>
+<a id="d10"></a>
+
+## D10. M3: index format, fetch source and `.git` (C2-C4)
+
+**Milestone:** M3. **Decided:** 2026-11-06 by martin.
+
+C2: the base index is rfsd's own flat mmap format, not rkyv or LMDB (plan 3.2). C3: M3 fetches blobs from the local repo client, not a blobless promisor clone (plan 3.2; blob sizes for `ls-tree -l` are the open problem for M5). C4: each project's `.git` is a symlink to its git dir, with no partial-clone presentation, index or fsmonitor (plan 3.3; M5). See [m3-design.md section 2](m3-design.md#2-contradictions-with-the-plan).
+
+**Replay-divergence risk:** none beyond design E1 and E8, which V1 and V2 test.
+
+<a id="d9"></a>
 
 ## D9. M3: the 2-minute checkout target is met by incremental import
 
@@ -186,6 +196,5 @@ Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git
 ## Still open (plan section 7)
 
 - Buildbarn from day one vs. local store until M6. M0 uses the local store.
-- M3 (proposed 2026-11-03, pending martin): three smaller deviations (index format, fetch source, `.git`); `out/` is decided (D8). See [m3-design.md section 2](m3-design.md#2-contradictions-with-the-plan-c2-c4-pending-martin).
 
 Plan section 0/4 says ~200k actions; AOSP 15 `sdk_car_x86_64` droid is 131k (see [m1.md](m1.md)).

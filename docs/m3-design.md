@@ -2,7 +2,7 @@
 
 Status (2026-11-06): V1 to V4 pass (V1 in the cloud, V2 to V4 on the build
 VM, results in section 4); the checkout target is met by incremental import
-(D9). C2 to C4 await martin's review
+(D9); C2 to C4 are decided (D10)
 ([design doc](https://claude.ai/artifact/PhLiPCjjLeTsetbS6WAPWy)). Milestone
 tag: **M3**.
 
@@ -58,11 +58,12 @@ Changes from the design doc: `rfsd shell` is a sudo command, not a request
 to the daemon over a socket; upper files have no `user.rfs.blake3` yet (their
 content is read and hashed, as on a real FS).
 
-## 2. Contradictions with the plan (C2-C4 pending martin)
+## 2. Contradictions with the plan
 
 - **C1 (decided, D8, 2026-11-03).** Plan 3.2 puts `out/` in the upper layer.
   M3 bind-mounts a real XFS directory at `/rfs/src/out`; `out/` moves into
   rfsd with M4's lazy outputs.
+- **C2-C4 (decided, D10, 2026-11-06).**
 - **C2.** Plan 3.2 suggests rkyv or LMDB for the index; it is a flat mmap
   format of our own (write-once data, no dependency).
 - **C3.** Plan 3.2 fetches from a blobless promisor clone. M3 fetches from the
