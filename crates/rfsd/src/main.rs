@@ -11,6 +11,7 @@ const USAGE: &str = "usage:
               [--uid N --gid N] [--strict-ro] [--no-passthrough] [--threads N]
               [--out-store <dir>]   (M4: store whose CAS holds lazy outputs' blobs)
               [--log-out]           (also log changes under out/ to changes.jsonl)
+              [--file-attr-ttl-ms N] (attr TTL of upper files; default 0, experimental)
   rfsd shell  --mnt <dir> [--out <dir>] [--src /rfs/src] [--cwd rel] -- cmd args...";
 
 struct Args(Vec<String>);
@@ -129,6 +130,9 @@ fn main() -> Result<()> {
             let out_store = a.opt("--out-store").map(PathBuf::from);
             let strict_ro = a.flag("--strict-ro");
             let log_out = a.flag("--log-out");
+            let file_ttl = std::time::Duration::from_millis(
+                a.opt("--file-attr-ttl-ms").map(|v| v.parse()).transpose()?.unwrap_or(0),
+            );
             let no_passthrough = a.flag("--no-passthrough");
             let threads = a.opt("--threads").map(|v| v.parse()).transpose()?.unwrap_or(32);
             a.done()?;
@@ -152,6 +156,7 @@ fn main() -> Result<()> {
                     strict_ro,
                     no_passthrough,
                     log_out,
+                    file_ttl,
                     out_cas: out_store.map(|s| rfs_store::cas::Cas::new(s.join("cas"))),
                 },
             )?;

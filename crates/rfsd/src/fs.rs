@@ -80,6 +80,10 @@ pub struct Config {
     pub out_cas: Option<rfs_store::cas::Cas>,
     /// Also log changes under `out/` to the change log (off by default).
     pub log_out: bool,
+    /// Attr TTL of upper non-directories (default 0). Experimental (M4 W2,
+    /// design F3): a write through an mmap of a passthrough file changes
+    /// mtime behind the kernel's cached attrs for up to this long.
+    pub file_ttl: Duration,
 }
 
 #[derive(Clone)]
@@ -563,7 +567,7 @@ impl RfsFs {
             // mount, after which the kernel drops them itself (E3). Upper
             // files stay uncached: passthrough writes change them.
             Src::Upper(m) if m.is_dir() => (Self::upper_attr(ino, m), BASE_TTL),
-            Src::Upper(m) => (Self::upper_attr(ino, m), ZERO),
+            Src::Upper(m) => (Self::upper_attr(ino, m), self.cfg.file_ttl),
         }
     }
 
