@@ -10,6 +10,7 @@ const USAGE: &str = "usage:
   rfsd mount  --index <file> --store <dir> --upper <dir> --mnt <dir> [--state <dir>]
               [--uid N --gid N] [--strict-ro] [--no-passthrough] [--threads N]
               [--out-store <dir>]   (M4: store whose CAS holds lazy outputs' blobs)
+              [--log-out]           (also log changes under out/ to changes.jsonl)
   rfsd shell  --mnt <dir> [--out <dir>] [--src /rfs/src] [--cwd rel] -- cmd args...";
 
 struct Args(Vec<String>);
@@ -127,6 +128,7 @@ fn main() -> Result<()> {
                 .unwrap_or(0);
             let out_store = a.opt("--out-store").map(PathBuf::from);
             let strict_ro = a.flag("--strict-ro");
+            let log_out = a.flag("--log-out");
             let no_passthrough = a.flag("--no-passthrough");
             let threads = a.opt("--threads").map(|v| v.parse()).transpose()?.unwrap_or(32);
             a.done()?;
@@ -149,6 +151,7 @@ fn main() -> Result<()> {
                     gid,
                     strict_ro,
                     no_passthrough,
+                    log_out,
                     out_cas: out_store.map(|s| rfs_store::cas::Cas::new(s.join("cas"))),
                 },
             )?;
