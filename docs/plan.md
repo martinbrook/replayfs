@@ -171,6 +171,7 @@ The obvious approach is to let the FUSE daemon record accesses. On its own, that
 
 - **AI Workstation 300 (128 GiB):** a full-replay build at roughly 16–20 GB fits in **tmpfs**, mirroring the AWS result. A good place to develop M0–M4.
 - **Proxmox box (20 CPUs, spinning disks):** usable for a Buildbarn cache node in M6. Spinning disks are fine for large sequential CAS reads but poor for many small blobs. Consider adding a small SSD for the CAS index.
+  - *Update 2026-11-07 (M6 prep):* the cache node went on a separate PC with the whole CAS on NVMe instead of the Proxmox HDDs. See [buildbarn.md](buildbarn.md).
 - **Kernel:** confirm ≥ 6.9 with `CONFIG_FUSE_PASSTHROUGH=y` and BTF enabled (for eBPF CO-RE) on whichever host runs `rfsd`.
 
 ---
