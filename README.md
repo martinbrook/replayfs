@@ -38,4 +38,5 @@ tail $HOME/.cache/replayfs/log/exec.jsonl  # hit / miss / uncacheable, with reas
 - [docs/m0-design.md](docs/m0-design.md): how recording and lookup work, replay-divergence risks, exit-test results
 - [docs/m2-design.md](docs/m2-design.md): M2 eBPF tracer (eBPF reads + seccomp-notify writes, rfs-traced daemon, dual mode), replay risks, validation
 - [docs/m3-design.md](docs/m3-design.md): M3 virtual checkout (`rfsd`: base index from Git trees, lazy fetch, passthrough, upper layer, `/rfs/src` namespace, OID input checks), replay risks, validation
+- [docs/buildbarn.md](docs/buildbarn.md): M6 shared cache, the bb-storage (CAS + AC) deployment in `deploy/buildbarn/`, sizing, operations, round-trip check
 - [docs/m0-aosp.md](docs/m0-aosp.md): running the exit test on an AOSP module, and where that deviates from the plan

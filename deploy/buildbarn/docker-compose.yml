@@ -1,0 +1,13 @@
+services:
+  bb-storage:
+    image: ghcr.io/buildbarn/bb-storage:20261023T030055Z-a00415f
+    container_name: bb-storage
+    command: /config/storage.jsonnet
+    restart: unless-stopped
+    ports:
+      - "8980:8980"   # REAPI gRPC (CAS, AC, ByteStream, Capabilities)
+      - "9980:9980"   # diagnostics / Prometheus metrics
+    volumes:
+      - ./config:/config:ro
+      - ${BB_STORAGE_DIR:-.}/storage-cas:/storage-cas
+      - ${BB_STORAGE_DIR:-.}/storage-ac:/storage-ac
