@@ -6,7 +6,12 @@ outputs = V2, replay 90 s vs 80 s, the gap is Ninja's per-edge FUSE requests;
 Ninja patch 0002 (D12): W1 passes; W2 rerun all 5,593 outputs = V2, 4,925
 depfiles handed over, action window 26 s -> 13 s (V2 8 s), rfsd requests
 299k -> 156k; wall 90.2 s unchanged because Ninja's graph load on the mount
-varied (64 s vs 78 s). Next: W3 full droid. Milestone tag:
+varied (64 s vs 78 s). W3a (full droid, V4 store, upper on HDD): cold
+2,453 s (V4 1,923), warm 821 s (V4 671); 223,305 hits; every lazily replayed
+output = V4 (the 93 diffs are all outputs of the 209 re-run actions:
+images, vbmeta, openwrt); upper 16-25 GB real vs 127 GB apparent. Lazy
+links cost ~2 ms of rfsd time per output (mknod, setxattr, setattr, rename)
+vs V4's reflinks; W3b (upper in tmpfs) next. Milestone tag:
 **M4**. The P4 resume test (SourceFS comparison) is folded in.
 
 Exit criteria (plan section 4): a full-replay AOSP build materializes only the
