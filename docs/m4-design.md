@@ -35,7 +35,17 @@ and native 16,774 s (+13.3%; the M3 bar for plain builds was +10%, so this
 is over it); Soong 470 s vs 345 s. 0 failed edges, 0 source writes, no FUSE
 errors; out/ 120 GB. Cost: 260M FUSE requests in the Ninja phase, 79M
 open + 81M release (78% of rfsd time), mean open 236 us, some ops stalled
-up to ~7 s on the HDD. Milestone tag:
+up to ~7 s on the HDD. martin chose to fix this before closing M4
+(8 Nov). Found in rfsd: every open created a passthrough backing (a second
+open of the file + register ioctl) under one global mutex, and release
+unregistered it; fsync, daemon reads and truncates held the global `files`
+lock during the I/O (fsync on the HDD: 140 ms mean). Fix: backings stay
+registered for the last 4,096 inodes (`--backing-cache`), keyed by what they
+read (risk F11); the daemon reuses the backing's fd instead of opening a
+second one; backing creation is serialized per inode, not globally; I/O runs
+outside the `files` lock. Cloud open bench (tests/m4/open-bench.py, 32
+processes): rfsd open 128 -> 8 us, 113k -> 177k opens/s; with a concurrent
+fsync loop 203 -> 12 us, 88k -> 156k opens/s. W4 rerun pending. Milestone tag:
 **M4**. The P4 resume test (SourceFS comparison) is folded in.
 
 Exit criteria (plan section 4): a full-replay AOSP build materializes only the
@@ -97,6 +107,7 @@ startup (175 s) and input checks stay.
 | F7 | Kernel allows one passthrough backing per inode | Opening a lazy file for write while another process reads it fails with EIO (loud). Same as M3 for sources; more likely in `out/`. Counted in the logs. |
 | F8 | Moving `out/` under FUSE changes what actions observe (`st_dev`, `st_ino`, listing order, `/proc/self/mountinfo`) | Observations don't include `dev`/`ino`; listings are hashed sorted. mountinfo: one mount fewer than M3 (no `out/` bind); actions that read it are already uncacheable or recorded. W2 compares outputs with V2 and plain. |
 | F9 | Upper in tmpfs is lost on reboot | Same as `rm -rf out/`: Ninja's log is in `out/` too, so the next build rebuilds or replays everything. |
+| F11 | A cached passthrough backing reads an old file after the name got new content | Each backing records what it reads: a CAS blob path (immutable) or the upper file's (dev, ino), which the cached fd keeps from being reused. An open reuses a backing only if that matches the file the lookup just found; rename over, unlink + create, lazy link, realize (both ways) all change it. W1 checks each, with a reader open across a rewrite; with the match removed W1 fails. `--backing-cache 0` drops backings at last close. |
 | F10 | Ninja patch 0002 (D12): deps from the handoff copy; edge start time from the lock file's clock | Same blob as the `out/` depfile; W1 2b checks `ninja -t deps` unchanged and a no-op rebuild. A coarser `out/` clock could only cause a rebuild, not a wrong output. |
 
 ## 4. P4: resume after a killed build

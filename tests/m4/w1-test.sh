@@ -195,6 +195,29 @@ echo more >> "$MNT/out/f3.hl"; [ "$(stat -c %s "$MNT/out/f3.txt")" = "$(stat -c 
 rm "$MNT/out/f3.hl"; [ "$(stat -c %h "$MNT/out/f3.txt")" = 1 ] || fail "F3: nlink after unlink"
 pass "F3: attr cache shows lazy link size, write, mmap write (also after close), hard link changes"
 
+# Backing cache: rfsd keeps passthrough backings registered after the last
+# close, keyed by what they read. Every way a name gets new content must
+# be seen by the next read, also by a reader that opened before.
+B=$MNT/out/bc.txt; printf 'one' > "$B"; cat "$B" >/dev/null; cat "$B" >/dev/null
+printf 'two!' > "$B.n"; mv "$B.n" "$B"; [ "$(cat "$B")" = 'two!' ] || fail "backing cache: rename over"
+rm "$B"; printf 'three' > "$B"; [ "$(cat "$B")" = three ] || fail "backing cache: unlink + create"
+printf 'four' > "$B"; [ "$(cat "$B")" = four ] || fail "backing cache: O_TRUNC rewrite"
+fresh /rfs/src/out/bc.txt; cmp -s "$B" "$BLOB" || fail "backing cache: lazy link over a cached real file"
+printf 'five' > "$B"; [ "$(cat "$B")" = five ] || fail "backing cache: realize after a cached blob read"
+fresh /rfs/src/out/bc.txt; cat "$B" >/dev/null; ln "$B" "$B.hl"; echo six >> "$B.hl"
+cmp -s "$B" "$B.hl" && [ "$(tail -c4 "$B")" = "six" ] || fail "backing cache: in-place realize via hard link"
+python3 - "$B" <<'P' || fail "backing cache: reader open across a rewrite"
+import os, sys
+p = sys.argv[1]
+with open(p, "w") as f: f.write("seven")
+r = open(p, "rb"); assert r.read() == b"seven"
+with open(p, "r+") as f: f.write("EIGHT")
+r.seek(0); assert r.read() == b"EIGHT", "same inode, shared backing"
+r.close()
+P
+rm -f "$B" "$B.hl"
+pass "backing cache: rename over, unlink+create, O_TRUNC, lazy link, realize, hard link, open reader all see new content"
+
 echo "== 4. FIFO, remount, fallback"
 mkfifo "$MNT/out/.ninja_fifo"; [ -p "$MNT/out/.ninja_fifo" ] || fail mkfifo
 (echo through > "$MNT/out/.ninja_fifo" &) ; [ "$(cat "$MNT/out/.ninja_fifo")" = through ] || fail "fifo i/o"

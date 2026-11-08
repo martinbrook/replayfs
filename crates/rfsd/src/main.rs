@@ -12,6 +12,7 @@ const USAGE: &str = "usage:
               [--out-store <dir>]   (M4: store whose CAS holds lazy outputs' blobs)
               [--log-out]           (also log changes under out/ to changes.jsonl)
               [--no-file-attr-cache] (upper file attrs with TTL 0, as M3)
+              [--backing-cache N] (passthrough backings kept open, default 4096)
   rfsd shell  --mnt <dir> [--out <dir>] [--src /rfs/src] [--cwd rel] -- cmd args...";
 
 struct Args(Vec<String>);
@@ -132,6 +133,7 @@ fn main() -> Result<()> {
             let log_out = a.flag("--log-out");
             let no_file_attr_cache = a.flag("--no-file-attr-cache");
             let no_passthrough = a.flag("--no-passthrough");
+            let backing_cache = a.opt("--backing-cache").map(|v| v.parse()).transpose()?.unwrap_or(4096);
             let threads = a.opt("--threads").map(|v| v.parse()).transpose()?.unwrap_or(32);
             a.done()?;
             std::fs::create_dir_all(&state)?;
@@ -155,6 +157,7 @@ fn main() -> Result<()> {
                     no_passthrough,
                     log_out,
                     no_file_attr_cache,
+                    backing_cache,
                     out_cas: out_store.map(|s| rfs_store::cas::Cas::new(s.join("cas"))),
                 },
             )?;

@@ -30,7 +30,7 @@
 //! Directory renames of base directories return EXDEV (as overlayfs without
 //! redirect_dir); tools fall back to copy + delete.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Write};
@@ -83,6 +83,10 @@ pub struct Config {
     /// Serve upper files with attr TTL 0, as M3 did (M4 caches them with
     /// explicit invalidation, design F3).
     pub no_file_attr_cache: bool,
+    /// Passthrough backings kept registered after their last close (M4 W4:
+    /// open + release of out/ files cost ~320 us; a hit skips the file open
+    /// and both backing ioctls). 0 = drop each backing at last close.
+    pub backing_cache: usize,
 }
 
 #[derive(Clone)]
@@ -104,11 +108,33 @@ struct Open {
     ino: u64,
     /// Opened with write access: counted in `writers`.
     writer: bool,
-    file: File,
-    /// A CAS blob of a base file (read-only).
+    /// Shared so that I/O on it (fsync, daemon reads) runs outside the
+    /// `files` lock.
+    file: Arc<File>,
+    /// A CAS blob (base file or lazy output, read-only).
     base: bool,
-    _backing: Option<Arc<BackingId>>,
+    _backing: Option<Arc<Backing>>,
 }
+
+/// What a passthrough backing reads: a CAS blob (immutable) or one upper
+/// file (dev, ino; the cached fd keeps the inode number from being reused).
+#[derive(Clone, PartialEq, Eq)]
+enum Ident {
+    Blob(PathBuf),
+    Upper(u64, u64),
+}
+
+struct Backing {
+    id: BackingId,
+    file: Arc<File>,
+    ident: Ident,
+}
+
+const INO_SHARDS: usize = 64;
+
+/// How `open` serves a file: own fd (write open), path the backing reads,
+/// blob?, FOPEN_KEEP_CACHE?, the upper file's identity from the lookup.
+type OpenPlan = (Option<File>, PathBuf, bool, bool, Option<Ident>);
 
 struct DirEnt {
     ino: u64,
@@ -128,7 +154,12 @@ pub struct RfsFs {
     changes: Mutex<File>,
     passthrough: AtomicBool,
     warned: AtomicBool,
-    backings: Mutex<HashMap<u64, (bool, Weak<BackingId>)>>,
+    backings: Mutex<HashMap<u64, Weak<Backing>>>,
+    /// The last `backing_cache` backings created, kept alive.
+    recent: Mutex<VecDeque<Arc<Backing>>>,
+    /// Serialize backing creation per inode: two different backings for
+    /// one inode make the second open fail (EIO).
+    ino_locks: [Mutex<()>; INO_SHARDS],
     stats: Arc<OpStats>,
     unlogged: AtomicU64,
     /// Open writable handles per inode (F3: their attrs are not cached).
@@ -293,6 +324,8 @@ fn lazy_blob(up: &Path) -> Option<rfs_store::Digest> {
 /// `lazy_blob` for an upper entry already stat'ed: only non-empty regular
 /// files can be lazy (an empty one with the xattr is an unfinished link).
 fn lazy_of(up: &Path, m: &Metadata) -> Option<rfs_store::Digest> {
+    // Not keyed on st_blocks: an xattr stored outside the inode (ext4)
+    // gives a placeholder blocks too.
     (m.is_file() && m.size() > 0).then(|| lazy_blob(up)).flatten()
 }
 
@@ -391,6 +424,8 @@ impl RfsFs {
             passthrough: AtomicBool::new(false),
             warned: AtomicBool::new(false),
             backings: Mutex::new(HashMap::new()),
+            recent: Mutex::new(VecDeque::new()),
+            ino_locks: std::array::from_fn(|_| Mutex::new(())),
             stats,
             unlogged: AtomicU64::new(0),
             writers: Mutex::new(HashMap::new()),
@@ -859,29 +894,37 @@ impl RfsFs {
     fn backing(
         &self,
         ino: u64,
-        base: bool,
-        path: &Path,
+        ident: Ident,
+        open_file: impl FnOnce() -> io::Result<File>,
         reply_backing: impl FnOnce(&File) -> io::Result<BackingId>,
-    ) -> Option<Arc<BackingId>> {
+    ) -> Option<Arc<Backing>> {
         if !self.passthrough.load(Ordering::Relaxed) {
             return None;
         }
-        let mut cache = self.backings.lock().unwrap();
-        if let Some((b, w)) = cache.get(&ino) {
-            if let (true, Some(id)) = (*b == base, w.upgrade()) {
-                return Some(id);
+        let _shard = self.ino_locks[ino as usize % INO_SHARDS].lock().unwrap();
+        if let Some(b) = self.backings.lock().unwrap().get(&ino).and_then(Weak::upgrade) {
+            if b.ident == ident {
+                return Some(b);
             }
         }
-        let file = if base {
-            File::open(path)
-        } else {
-            sys_open(path, libc::O_RDWR, 0).or_else(|_| sys_open(path, libc::O_RDONLY, 0))
-        };
-        match file.and_then(|f| reply_backing(&f)) {
-            Ok(id) => {
-                let id = Arc::new(id);
-                cache.insert(ino, (base, Arc::downgrade(&id)));
-                Some(id)
+        // Open and register outside the map lock (an HDD open can take
+        // seconds); the shard lock keeps this inode's backing unique.
+        match open_file().and_then(|f| reply_backing(&f).map(|id| (id, f))) {
+            Ok((id, f)) => {
+                let b = Arc::new(Backing {
+                    id,
+                    file: Arc::new(f),
+                    ident,
+                });
+                self.backings.lock().unwrap().insert(ino, Arc::downgrade(&b));
+                if self.cfg.backing_cache > 0 {
+                    let mut r = self.recent.lock().unwrap();
+                    r.push_back(b.clone());
+                    while r.len() > self.cfg.backing_cache {
+                        r.pop_front();
+                    }
+                }
+                Some(b)
             }
             Err(e) => {
                 if !self.warned.swap(true, Ordering::Relaxed) {
@@ -1107,9 +1150,10 @@ impl Filesystem for RfsFs {
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         let _op = self.op(1);
         if let Some(fh) = fh {
-            if let Some(o) = self.files.lock().unwrap().get(&fh.0) {
+            let open = self.files.lock().unwrap().get(&fh.0).map(|o| (o.base, o.file.clone()));
+            if let Some((base, file)) = open {
                 // Open upper files: the fd is the truth (also after unlink).
-                if let (false, Ok(m)) = (o.base, o.file.metadata()) {
+                if let (false, Ok(m)) = (base, file.metadata()) {
                     let (a, _) = self.attr(ino.0, &Src::Upper(m));
                     return reply.attr(&ZERO, &a);
                 }
@@ -1164,7 +1208,8 @@ impl Filesystem for RfsFs {
                 if let Src::Upper(_) = src {
                     self.realize(&up, sz == 0).map_err(err)?;
                 }
-                let via_fh = fh.and_then(|fh| self.files.lock().unwrap().get(&fh.0).map(|o| o.file.set_len(sz)));
+                let fh_file = fh.and_then(|fh| self.files.lock().unwrap().get(&fh.0).map(|o| o.file.clone()));
+                let via_fh = fh_file.map(|f| f.set_len(sz));
                 match via_fh {
                     Some(r) => r.map_err(err)?,
                     None => sys_open(&up, libc::O_WRONLY, 0)
@@ -1408,7 +1453,9 @@ impl Filesystem for RfsFs {
         let _op = self.op(11);
         let f = flags.0;
         let write = f & libc::O_ACCMODE != libc::O_RDONLY || f & libc::O_TRUNC != 0;
-        let r = (|| -> Result<(File, bool, PathBuf, bool), Errno> {
+        // (own fd for a write open, path the backing reads, blob?, keep
+        // cache, upper file's (dev, ino) from the lookup's stat)
+        let r = (|| -> Result<OpenPlan, Errno> {
             let (path, src) = self.lookup_ino(ino.0)?;
             let up = self.cfg.upper.join(&path);
             if write {
@@ -1422,7 +1469,7 @@ impl Filesystem for RfsFs {
                 if f & libc::O_TRUNC != 0 {
                     strip_suid(&up).map_err(err)?;
                 }
-                return Ok((file, false, up, false));
+                return Ok((Some(file), up, false, false, None));
             }
             match src {
                 Src::Upper(m) => {
@@ -1430,10 +1477,9 @@ impl Filesystem for RfsFs {
                         // Served from the blob, like a base file, but never
                         // FOPEN_KEEP_CACHE: the inode can become real.
                         let blob = self.blob_path(&d).ok_or(Errno::EIO)?;
-                        return Ok((File::open(&blob).map_err(err)?, true, blob, false));
+                        return Ok((None, blob, true, false, None));
                     }
-                    let keep = f & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY | libc::O_TRUNC);
-                    Ok((sys_open(&up, keep, 0).map_err(err)?, false, up, false))
+                    Ok((None, up, false, false, Some(Ident::Upper(m.dev(), m.ino()))))
                 }
                 Src::Base(i) => {
                     let n = self.idx.node(i);
@@ -1441,42 +1487,74 @@ impl Filesystem for RfsFs {
                         return Err(Errno::EISDIR);
                     }
                     let d = self.content(i).map_err(err)?;
-                    let blob = self.blobs.cas().path(&d);
-                    Ok((File::open(&blob).map_err(err)?, true, blob, true))
+                    Ok((None, self.blobs.cas().path(&d), true, true, None))
                 }
             }
         })();
-        match r {
-            Ok((file, base, bpath, keep)) => {
-                let fh = self.new_fh();
-                if write {
-                    // Before the reply: from here on attrs are served
-                    // uncached, and what the kernel held is dropped.
-                    self.add_writer(ino.0);
-                    self.inval(ino.0);
-                }
-                let b = self.backing(ino.0, base, &bpath, |f| reply.open_backing(f));
-                let flags = if keep && b.is_none() {
-                    FopenFlags::FOPEN_KEEP_CACHE
-                } else {
-                    FopenFlags::empty()
-                };
-                self.files.lock().unwrap().insert(
-                    fh,
-                    Open {
-                        ino: ino.0,
-                        writer: write,
-                        file,
-                        base,
-                        _backing: b.clone(),
-                    },
-                );
-                match b {
-                    Some(id) => reply.opened_passthrough(FileHandle(fh), flags, &id),
-                    None => reply.opened(FileHandle(fh), flags),
-                }
+        let (own, bpath, base, keep, upper_ident) = match r {
+            Ok(v) => v,
+            Err(e) => return reply.error(e),
+        };
+        let open_backing_file = |p: &Path, blob: bool| {
+            if blob {
+                File::open(p)
+            } else {
+                sys_open(p, libc::O_RDWR, 0).or_else(|_| sys_open(p, libc::O_RDONLY, 0))
             }
-            Err(e) => reply.error(e),
+        };
+        // Identity of what the backing reads: a blob, or the upper file
+        // as it is now (stat by path; for a write open, the file just
+        // opened, after any realize).
+        let ident = match (base, upper_ident, &own) {
+            (true, _, _) => Ok(Ident::Blob(bpath.clone())),
+            (false, Some(i), _) => Ok(i),
+            (false, None, Some(file)) => file.metadata().map(|m| Ident::Upper(m.dev(), m.ino())),
+            (false, None, None) => fs::metadata(&bpath).map(|m| Ident::Upper(m.dev(), m.ino())),
+        };
+        let b = match ident {
+            Ok(ident) => self.backing(
+                ino.0,
+                ident,
+                || open_backing_file(&bpath, base),
+                |f| reply.open_backing(f),
+            ),
+            Err(_) => None,
+        };
+        // The daemon's own fd: the write open's, else the backing's, else
+        // (no passthrough) a fresh read-only one.
+        let file = match (own, &b) {
+            (Some(file), _) => Arc::new(file),
+            (None, Some(b)) => b.file.clone(),
+            (None, None) => match File::open(&bpath) {
+                Ok(file) => Arc::new(file),
+                Err(e) => return reply.error(err(e)),
+            },
+        };
+        let fh = self.new_fh();
+        if write {
+            // Before the reply: from here on attrs are served
+            // uncached, and what the kernel held is dropped.
+            self.add_writer(ino.0);
+            self.inval(ino.0);
+        }
+        let flags = if keep && b.is_none() {
+            FopenFlags::FOPEN_KEEP_CACHE
+        } else {
+            FopenFlags::empty()
+        };
+        self.files.lock().unwrap().insert(
+            fh,
+            Open {
+                ino: ino.0,
+                writer: write,
+                file,
+                base,
+                _backing: b.clone(),
+            },
+        );
+        match b {
+            Some(b) => reply.opened_passthrough(FileHandle(fh), flags, &b.id),
+            None => reply.opened(FileHandle(fh), flags),
         }
     }
 
@@ -1492,14 +1570,13 @@ impl Filesystem for RfsFs {
         reply: ReplyData,
     ) {
         let _op = self.op(12);
-        let files = self.files.lock().unwrap();
-        let Some(o) = files.get(&fh.0) else {
+        let Some(file) = self.files.lock().unwrap().get(&fh.0).map(|o| o.file.clone()) else {
             return reply.error(Errno::EBADF);
         };
         let mut buf = vec![0u8; size as usize];
         let mut n = 0;
         while n < buf.len() {
-            match o.file.read_at(&mut buf[n..], offset + n as u64) {
+            match file.read_at(&mut buf[n..], offset + n as u64) {
                 Ok(0) => break,
                 Ok(k) => n += k,
                 Err(e) => return reply.error(err(e)),
@@ -1521,11 +1598,10 @@ impl Filesystem for RfsFs {
         reply: ReplyWrite,
     ) {
         let _op = self.op(13);
-        let files = self.files.lock().unwrap();
-        let Some(o) = files.get(&fh.0) else {
+        let Some(file) = self.files.lock().unwrap().get(&fh.0).map(|o| o.file.clone()) else {
             return reply.error(Errno::EBADF);
         };
-        match o.file.write_all_at(data, offset) {
+        match file.write_all_at(data, offset) {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(err(e)),
         }
@@ -1573,10 +1649,12 @@ impl Filesystem for RfsFs {
 
     fn fsync(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
         let _op = self.op(16);
-        let files = self.files.lock().unwrap();
-        let r = match files.get(&fh.0) {
-            Some(o) if datasync => o.file.sync_data(),
-            Some(o) => o.file.sync_all(),
+        // Not under the `files` lock: an fsync on the HDD takes ~140 ms
+        // and every open and release needs that lock (M4 W4).
+        let file = self.files.lock().unwrap().get(&fh.0).map(|o| o.file.clone());
+        let r = match file {
+            Some(f) if datasync => f.sync_data(),
+            Some(f) => f.sync_all(),
             None => Ok(()),
         };
         match r {
@@ -1770,21 +1848,26 @@ impl Filesystem for RfsFs {
                 if writer {
                     self.add_writer(ino);
                 }
-                let b = self.backing(ino, false, &up, |f| reply.open_backing(f));
+                let b = self.backing(
+                    ino,
+                    Ident::Upper(m.dev(), m.ino()),
+                    || sys_open(&up, libc::O_RDWR, 0).or_else(|_| sys_open(&up, libc::O_RDONLY, 0)),
+                    |f| reply.open_backing(f),
+                );
                 self.files.lock().unwrap().insert(
                     fh,
                     Open {
                         ino,
                         writer,
-                        file,
+                        file: Arc::new(file),
                         base: false,
                         _backing: b.clone(),
                     },
                 );
                 let a = Self::upper_attr(ino, &m);
                 match b {
-                    Some(id) => {
-                        reply.created_passthrough(&ZERO, &a, Generation(0), FileHandle(fh), FopenFlags::empty(), &id)
+                    Some(b) => {
+                        reply.created_passthrough(&ZERO, &a, Generation(0), FileHandle(fh), FopenFlags::empty(), &b.id)
                     }
                     None => reply.created(&ZERO, &a, Generation(0), FileHandle(fh), FopenFlags::empty()),
                 }
