@@ -14,10 +14,10 @@ section aside{display:none}
 ul,ol{padding-left:1.2em}
 </style></head><body>
 <section id="cover" data-transition="fade" style="background:#14213D;color:#F4F1EA;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px;display:flex;flex-direction:column;justify-content:space-between">
-<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;color:#F0A35E;letter-spacing:2px;text-transform:uppercase">replayfs · status 6 Nov 2026</p>
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;color:#F0A35E;letter-spacing:2px;text-transform:uppercase">replayfs · status 8 Nov 2026</p>
 <div style="display:flex;flex-direction:column;gap:32px">
 <h1 style="font-size:120px;font-weight:700;line-height:1.05">Plan and progress</h1>
-<p style="font-size:44px;line-height:1.3;color:#BFC8D9;width:1400px">Build-step record and replay for AOSP 16 on a virtual checkout. Four of eight milestones done: M3 (FUSE checkout) passed 6 Nov.</p>
+<p style="font-size:44px;line-height:1.3;color:#BFC8D9;width:1400px">Build-step record and replay for AOSP 16 on a virtual checkout. Four of eight milestones done: M3 (FUSE checkout) passed 6 Nov; M4 (lazy outputs) met its replay target 8 Nov.</p>
 </div>
 <div style="display:flex;gap:64px">
 <div style="display:flex;flex-direction:column;gap:4px"><p style="font-size:72px;font-weight:700;color:#F0A35E">4 / 8</p><p style="font-size:24px;color:#BFC8D9">milestones done (M0–M3)</p></div>
@@ -50,10 +50,10 @@ ul,ol{padding-left:1.2em}
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">FUSE virtual checkout</h3>
 <p style="font-size:24px;line-height:1.35;color:#4A5568">Full droid on FUSE: plain build +7.8%, replay 1,923 s cold, hit outputs identical, no source writes.</p>
 </div>
-<div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
-<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M4 · PLANNED</p>
+<div style="display:flex;flex-direction:column;gap:12px;background:#FFFFFF;padding:32px;border:2px solid #C4651C;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#C4651C">M4 · IN PROGRESS</p>
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">Lazy outputs</h3>
-<p style="font-size:24px;line-height:1.35;color:#4A5568">Target: full-droid replay on tmpfs under 15 min.</p>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">Exit run passed 8 Nov: full-droid warm replay 822 s on tmpfs (target &lt; 900 s). Left: resume test, plain build with out/ in rfsd.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M5 · PLANNED</p>
@@ -86,10 +86,12 @@ ul,ol{padding-left:1.2em}
 <div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">R2 · RAM disk, warm (SSD upper bound)</p><div style="width:102px;height:36px;background:#2F6FB0;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">722 s</p></div>
 <div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">V4 · M3 on FUSE, cold</p><div style="width:272px;height:36px;background:#14213D;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">1,923 s</p></div>
 <div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">V4 · M3 on FUSE, warm</p><div style="width:95px;height:36px;background:#14213D;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">671 s</p></div>
+<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">W3b · M4 lazy, tmpfs upper, cold</p><div style="width:269px;height:36px;background:#C4651C;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">1,904 s</p></div>
+<div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px">W3b · M4 lazy, tmpfs upper, warm</p><div style="width:116px;height:36px;background:#C4651C;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;white-space:nowrap">822 s</p></div>
 <div style="display:flex;align-items:center;gap:24px"><p style="width:520px;font-size:28px;color:#C4651C;font-weight:600">Target · M4 on tmpfs</p><div style="width:127px;height:36px;border:3px dashed #C4651C;border-radius:6px"></div><p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;color:#C4651C;white-space:nowrap">&lt; 900 s (target)</p></div>
 </div>
-<p style="font-size:28px;line-height:1.4;color:#4A5568;width:1500px">B–R2: 0 of 358,985 outputs differ from run B (RAM: same 10 non-reproducible images). V4: 0 replayed outputs differ from its own record. source.dev claims 4 m 32 s on tmpfs (their number).</p>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6577">Measured on build VM 101 (32 cores, HDD RAIDZ1). Blue = real FS · navy = FUSE (M3) · dashed = target. Bars to scale.</p>
+<p style="font-size:28px;line-height:1.4;color:#4A5568;width:1500px">B–R2: 0 of 358,985 outputs differ from run B (RAM: same 10 non-reproducible images). V4: 0 replayed outputs differ from its own record. W3b: 0 lazily replayed outputs differ from V4. source.dev claims 4 m 32 s on tmpfs (their number).</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#5B6577">Measured on build VM 101 (32 cores, HDD RAIDZ1). Blue = real FS · navy = FUSE (M3) · orange = M4 lazy outputs · dashed = target. Bars to scale.</p>
 <aside>V4 is not like-for-like with D and K: a fresh record on an empty out/, the checkout served by rfsd, and the hash cache already filled by the record. Cold = first replay after dropping caches; warm = page cache already populated. The RAM-disk run is the best case for an SSD. Remaining limits: one uncacheable 168 s trusty action at the end, ~175 s Ninja startup, and Ninja forking from a 21 GB process.</aside>
 </section>
 
@@ -109,6 +111,24 @@ ul,ol{padding-left:1.2em}
 <p style="font-size:26px;line-height:1.4;color:#BFC8D9;width:1660px">0 outputs of replayed actions differ from the record; no build step wrote to the source tree (Soong, Kati, nsjail included).</p>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">18,440 s = native plain 16,763 s + 10%. 7,080 s = M1 run 6 replay on HDD. Measured 4–6 Nov on VM 101.</p>
 <aside>Fixes found on the way: CRLF checkouts (617 files), rfsd fd limit, and the upper root's zero attr TTL that made every stat a FUSE round trip (libbase replay 261 → 80 s). The cold first import is random Git reads on the HDD pool; re-imports reuse unchanged projects' listings (D9). Next: M4 lazy outputs.</aside>
+</section>
+
+<section id="m4" data-transition="fade" style="background:#14213D;color:#F4F1EA;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<h2 style="font-size:72px;font-weight:700;line-height:1.1">M4 in progress: lazy outputs</h2>
+<table style="font-size:26px;color:#F4F1EA">
+<tr style="background:#24345A"><th style="width:42%;text-align:left">Test</th><th style="width:22%;text-align:left">Measured</th><th style="width:22%;text-align:left">Compare</th><th style="width:14%;text-align:left">Status</th></tr>
+<tr><td>W1 lazy files, every write path (cloud)</td><td>all pass</td><td>also without passthrough</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>W2 libbase replay, out/ in rfsd</td><td>90 s</td><td>V2 80 s</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>W3a full-droid replay, upper on HDD, cold / warm</td><td>2,453 / 822 s</td><td>V4 1,923 / 671 s</td><td style="color:#F0A35E">Slower</td></tr>
+<tr><td>W3b full-droid replay, upper in tmpfs, cold / warm</td><td>1,904 / 822 s</td><td>target warm &lt; 900 s</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Disk used by out/ (W3b warm)</td><td>17 GB</td><td>128 GB apparent</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Outputs written as lazy links / bytes copied</td><td>428,786 / 0</td><td>depfiles handed to Ninja</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>P4 resume after kill -9 (libbase)</td><td>–</td><td>–</td><td style="color:#BFC8D9">Next</td></tr>
+<tr><td>W4 plain full-droid build, out/ in rfsd</td><td>–</td><td>V3 18,084 s</td><td style="color:#BFC8D9">Next</td></tr>
+</table>
+<p style="font-size:26px;line-height:1.4;color:#BFC8D9;width:1660px">0 lazily replayed outputs differ from V4. The 93 diffs are images from the 45 Rust-cascade misses (99.97% hits), as in M3.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">Replay of the M3 V4 store, store on HDD (M4-C1), upper in a 40 GB tmpfs. Measured 6–8 Nov on VM 101.</p>
+<aside>Ninja patch 0002 (D12) moves the per-edge lock file and replayed depfiles off FUSE: libbase action window 26 → 13 s. Warm is not faster than M3: each lazy link is four FUSE requests, about 2 ms of rfsd time, and rfsd threads are mostly idle, so this looks like CPU queueing with 32 actions on 32 cores (guess). tmpfs helps cold only.</aside>
 </section>
 
 <script>

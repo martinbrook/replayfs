@@ -1,0 +1,17 @@
+<section id="m4" data-transition="fade" style="background:#14213D;color:#F4F1EA;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<h2 style="font-size:72px;font-weight:700;line-height:1.1">M4 in progress: lazy outputs</h2>
+<table style="font-size:26px;color:#F4F1EA">
+<tr style="background:#24345A"><th style="width:42%;text-align:left">Test</th><th style="width:22%;text-align:left">Measured</th><th style="width:22%;text-align:left">Compare</th><th style="width:14%;text-align:left">Status</th></tr>
+<tr><td>W1 lazy files, every write path (cloud)</td><td>all pass</td><td>also without passthrough</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>W2 libbase replay, out/ in rfsd</td><td>90 s</td><td>V2 80 s</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>W3a full-droid replay, upper on HDD, cold / warm</td><td>2,453 / 822 s</td><td>V4 1,923 / 671 s</td><td style="color:#F0A35E">Slower</td></tr>
+<tr><td>W3b full-droid replay, upper in tmpfs, cold / warm</td><td>1,904 / 822 s</td><td>target warm &lt; 900 s</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Disk used by out/ (W3b warm)</td><td>17 GB</td><td>128 GB apparent</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Outputs written as lazy links / bytes copied</td><td>428,786 / 0</td><td>depfiles handed to Ninja</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>P4 resume after kill -9 (libbase)</td><td>–</td><td>–</td><td style="color:#BFC8D9">Next</td></tr>
+<tr><td>W4 plain full-droid build, out/ in rfsd</td><td>–</td><td>V3 18,084 s</td><td style="color:#BFC8D9">Next</td></tr>
+</table>
+<p style="font-size:26px;line-height:1.4;color:#BFC8D9;width:1660px">0 lazily replayed outputs differ from V4. The 93 diffs are images from the 45 Rust-cascade misses (99.97% hits), as in M3.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">Replay of the M3 V4 store, store on HDD (M4-C1), upper in a 40 GB tmpfs. Measured 6–8 Nov on VM 101.</p>
+<aside>Ninja patch 0002 (D12) moves the per-edge lock file and replayed depfiles off FUSE: libbase action window 26 → 13 s. Warm is not faster than M3: each lazy link is four FUSE requests, about 2 ms of rfsd time, and rfsd threads are mostly idle, so this looks like CPU queueing with 32 actions on 32 cores (guess). tmpfs helps cold only.</aside>
+</section>

@@ -11,7 +11,14 @@ varied (64 s vs 78 s). W3a (full droid, V4 store, upper on HDD): cold
 output = V4 (the 93 diffs are all outputs of the 209 re-run actions:
 images, vbmeta, openwrt); upper 16-25 GB real vs 127 GB apparent. Lazy
 links cost ~2 ms of rfsd time per output (mknod, setxattr, setattr, rename)
-vs V4's reflinks; W3b (upper in tmpfs) next. Milestone tag:
+vs V4's reflinks. W3b r2 (upper in a 40 GB tmpfs, 8 Nov; the first W3b
+attempt was cut short by coverage.sh's 25 GB free-disk guard): **cold 1,904 s,
+warm 822 s, exit criterion met** (< 900 s; 223,164 hits, 45 misses = Rust
+cascades as in M3, 99.97%); 0 lazily replayed outputs differ from V4; upper
+17 GB real / 128 GB apparent. tmpfs helps cold only. rfsd profile (wchan
+samples, no perf on the VM): 85% of worker samples idle, ~2% futex, no disk
+wait; the ~600 us per mknod/rename looks like CPU time or run-queue wait with
+32 actions on 32 cores (guess). Left: P4, W4. Milestone tag:
 **M4**. The P4 resume test (SourceFS comparison) is folded in.
 
 Exit criteria (plan section 4): a full-replay AOSP build materializes only the
