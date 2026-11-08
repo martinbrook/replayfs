@@ -18,7 +18,18 @@ cascades as in M3, 99.97%); 0 lazily replayed outputs differ from V4; upper
 17 GB real / 128 GB apparent. tmpfs helps cold only. rfsd profile (wchan
 samples, no perf on the VM): 85% of worker samples idle, ~2% futex, no disk
 wait; the ~600 us per mknod/rename looks like CPU time or run-queue wait with
-32 actions on 32 cores (guess). Left: P4, W4. Milestone tag:
+32 actions on 32 cores (guess). P4 (libbase, 8 Nov): record killed with
+-9 at 1,680 and 3,901 of 5,523 actions and restarted, then a lazy replay
+killed at 50% and restarted; all checks pass: 0 completed actions
+re-recorded, 0 missing blobs, 0 `.tmp` files in the CAS, 0 half-linked
+names in out/ (also after remount, `.rfs-work` empty), outputs = V2 for both
+record and replay. Finding: 3 strip actions re-run right after kill 1
+recorded the killed run's leftover `stripped/libc++.so.tmp` as an observed
+input, so the clean replay missed them (2,797 hits, 3 misses before its own
+kill). A miss, not a wrong output: a leftover can only change what an action
+observes, and a different observation is a miss. Native Ninja resumes see
+the same leftovers. Left for M7 (resume hardening): treat paths an action
+deletes before reading as non-inputs. Left: W4. Milestone tag:
 **M4**. The P4 resume test (SourceFS comparison) is folded in.
 
 Exit criteria (plan section 4): a full-replay AOSP build materializes only the
