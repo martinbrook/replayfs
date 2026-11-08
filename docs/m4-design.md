@@ -29,7 +29,13 @@ input, so the clean replay missed them (2,797 hits, 3 misses before its own
 kill). A miss, not a wrong output: a leftover can only change what an action
 observes, and a different observation is a miss. Native Ninja resumes see
 the same leftovers. Left for M7 (resume hardening): treat paths an action
-deletes before reading as non-inputs. Left: W4. Milestone tag:
+deletes before reading as non-inputs. W4 (8 Nov, full-droid plain build,
+out/ in rfsd's upper on the HDD XFS): Ninja 19,005 s vs V3 18,084 s (+5.1%)
+and native 16,774 s (+13.3%; the M3 bar for plain builds was +10%, so this
+is over it); Soong 470 s vs 345 s. 0 failed edges, 0 source writes, no FUSE
+errors; out/ 120 GB. Cost: 260M FUSE requests in the Ninja phase, 79M
+open + 81M release (78% of rfsd time), mean open 236 us, some ops stalled
+up to ~7 s on the HDD. Milestone tag:
 **M4**. The P4 resume test (SourceFS comparison) is folded in.
 
 Exit criteria (plan section 4): a full-replay AOSP build materializes only the
