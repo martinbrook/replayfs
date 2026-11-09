@@ -2,8 +2,8 @@
 
 Status (2026-11-09): design approved (D14), X4 moved to M6. G1-G6 built;
 **X1 passes in the cloud** (`sudo tests/m5/x1-test.sh`, also with
-`RFSD_ARGS=--no-passthrough`; M3 V1 and M4 W1 still pass). X2 script ready
-(`tests/m5/x2.sh`), not run yet; X3 not started.
+`RFSD_ARGS=--no-passthrough`; M3 V1 and M4 W1 still pass). **X2 passed on the VM**
+(below); X3 not started.
 Milestone tag: **M5**.
 
 Exit criteria (plan section 4): `git status` / `commit` / `rebase` behave
@@ -148,6 +148,23 @@ M6 work; this design does not touch REAPI.
   client's (`git ls-files -s`). Proposed targets (guesses, to be agreed):
   warm `git status` in `frameworks/base` < 1 s with fsmonitor, warm `repo
   status` no slower than on the real checkout.
+  **X2 result (VM, 9 Nov, git 2.47.3, standing IO cap 40/30 MiB/s and 300
+  IOPS):** import 1,011 projects / 1,848,969 entries 283 s (first import
+  after the listing-cache key change, so every project relisted), `rfsd
+  checkout` 57 s writing 1,545,055 index entries (`.repo` in the upper:
+  264 MB). `ls-files -s` identical to the real client in 1,011/1,011
+  projects; `git status` output identical with fsmonitor on, off and on the
+  real client; hook used; no Git warnings. `git status` in
+  `frameworks/base` (61,144 files): cold 35 s on the mount vs 303 s on the
+  real client (both after `drop_caches`, capped); steady state (plain `git
+  status`, fsmonitor extension present) 0.45-0.66 s vs 0.81 s on the real
+  client: two thirds of it is `traverse_trees` (index vs HEAD), 0 lstats,
+  untracked cache hit, hook 37 ms. The script's own warm runs (7-12 s) used
+  `--untracked-files=all` right after the first fsmonitor query, i.e. Git was
+  still building its fsmonitor and untracked-cache state. `repo status` on
+  the mount: 123 s first, 32 s again; the real client's `repo status` was cut
+  by the 2-hour job limit under the cap. 990 small blobs (309 KB, the
+  `.gitignore`/`.gitattributes` files) fetched in all.
 - **X3 (VM, ~1-2 h + network):** blobless shared store from googlesource
   for the AOSP 16 manifest (time, bytes), then `rfsd sync` from the current
   revision to a later one (about a week of `android16` branch, revisions to
