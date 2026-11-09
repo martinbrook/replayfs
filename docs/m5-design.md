@@ -1,6 +1,9 @@
 # M5: Git integration, design and validation
 
-Status (2026-11-09): **design approved (D14)**, X4 moved to M6. Building.
+Status (2026-11-09): design approved (D14), X4 moved to M6. G1-G6 built;
+**X1 passes in the cloud** (`sudo tests/m5/x1-test.sh`, also with
+`RFSD_ARGS=--no-passthrough`; M3 V1 and M4 W1 still pass). X2 script ready
+(`tests/m5/x2.sh`), not run yet; X3 not started.
 Milestone tag: **M5**.
 
 Exit criteria (plan section 4): `git status` / `commit` / `rebase` behave
@@ -52,6 +55,27 @@ rfsd checkout --index <index> --objects <objects-dir> --upper <upper> --top <src
 # later: one week of upstream
 rfsd sync --mnt /rfs/mnt/aosp --manifest new.xml --prev <index> --index <new-index>
 ```
+
+### As built (`crates/rfsd`)
+
+| Piece | File | Notes |
+|---|---|---|
+| G5 index | `index.rs` | `RFSIDX03`: 128-byte header (adds `mtimes_off`, `n_mtimes`), node bytes 60..64 = mtime slot, slot 0 = import time = every node's ctime. `RFSIDX02` still read. `Builder::inherit(prev)` keeps old mtimes. |
+| Import | `import.rs` | `--prev <index>`, `--virtual-repo`; writes `<index>.projects.json` (name, path, commit, source gitdir). Symlinks and gitlinks now keep their OID (listing cache key v2, so the first import after upgrading relists every project). |
+| G1/G3 | `git.rs` | `rfsd checkout` (unmounted). Git index v2 without extensions; Git adds FSMN/UNTR on first status. The index file is written after the clock passes the import's second, so no entry is racily clean. |
+| G4 | `git.rs`, `fs.rs` | rfsd logs `wopen`/`wclose` with the file handle, `rename_to` for the destination, and a `mount` marker; every log line is one `write(2)`. The hook reports a file from its write open until its release (passthrough writes are invisible to rfsd) and never moves the token past an unreleased open; a `mount` line clears opens from an earlier rfsd. |
+| G6 | `sync.rs` | `rfsd sync` (unmounted; `<state>/lock` is held by a mount, so sync and checkout refuse while mounted, risk M8). |
+
+Found while building:
+
+- Commits made in a checkout write objects into the shared object store,
+  which on the VM is the source client's (G2 by design; X1 checks nothing
+  else in the source client changes).
+- Git takes `index.lock` and rewrites the index on most `git status` runs,
+  so the change log now has lines under `.repo/`. The "0 source-tree writes"
+  checks of V3/W4 must exclude `.repo/` from now on.
+- `git status` still reads `.gitignore` files (and `.gitattributes` for
+  some paths): X1 allows exactly those blob fetches.
 
 ## 2. Contradictions with the plan
 

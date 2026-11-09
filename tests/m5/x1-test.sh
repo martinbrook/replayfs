@@ -210,6 +210,9 @@ echo "== 5. rfsd sync"
 echo local > "$MNT/extra/lib/nested/n.txt"
 M_SRC=$(stat -c %y "$MNT/proj/src/main.c"); C_SRC=$(stat -c %z "$MNT/proj/src/main.c")
 M_DIR=$(stat -c %y "$MNT/proj/src")
+"$RFSD" sync --index "$WORK/index" --new-index "$WORK/index.x" --manifest "$WORK/manifest.xml" --top "$C" \
+  --store "$WORK/store" --upper "$WORK/upper" 2>"$WORK/sync-mounted.err" && fail "sync ran while mounted"
+grep -q 'in use' "$WORK/sync-mounted.err" || fail "sync while mounted: $(cat "$WORK/sync-mounted.err")"
 unmount
 up() { # project file content
   local g=$C/.repo/projects/$1.git w=$WORK/w-$RANDOM
@@ -256,6 +259,7 @@ def times(f):
 c1, m1 = times(sys.argv[1]); c2, m2 = times(sys.argv[2])
 assert c2 > max([c1] + m1), (c1, m1, c2)
 P
+pass "sync refused while mounted"
 pass "sync: proj moved (edits kept, status = moved clone), 2 projects kept; 0 blobs; mtimes kept/renewed; all ctimes new"
 unmount
 echo "PASS: M5 X1"

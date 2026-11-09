@@ -55,6 +55,23 @@ impl Args {
     }
 }
 
+/// Exclusive lock on `<state>/lock` for as long as the returned file lives:
+/// held by a mount, and taken by checkout and sync, which must not run
+/// while the checkout is mounted (M5 risk M8).
+fn lock_state(state: &std::path::Path, what: &str) -> Result<std::fs::File> {
+    std::fs::create_dir_all(state)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state.join("lock"))?;
+    use std::os::fd::AsRawFd;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        bail!("{what}: {} is in use (is the checkout mounted?)", state.display());
+    }
+    Ok(f)
+}
+
 fn env_u32(k: &str) -> Option<u32> {
     std::env::var(k).ok()?.parse().ok()
 }
@@ -145,7 +162,7 @@ fn main() -> Result<()> {
             let rfsd = std::env::current_exe()?;
             std::fs::create_dir_all(&upper)?;
             let upper = std::fs::canonicalize(&upper)?;
-            std::fs::create_dir_all(&state)?;
+            let _lock = lock_state(&state, "rfsd checkout")?;
             let log = std::fs::canonicalize(&state)?.join("changes.jsonl");
             let s = rfsd::git::checkout(&rfsd::git::CheckoutOptions {
                 index: &index,
@@ -193,6 +210,7 @@ fn main() -> Result<()> {
                 .unwrap_or(0);
             let jobs = a.opt("-j").map(|j| j.parse()).transpose()?.unwrap_or(32);
             a.done()?;
+            let _lock = lock_state(&state, "rfsd sync")?;
             let s = rfsd::sync::sync(&rfsd::sync::Options {
                 index: &index,
                 new_index: &new_index,
@@ -261,7 +279,7 @@ fn main() -> Result<()> {
             let backing_cache = a.opt("--backing-cache").map(|v| v.parse()).transpose()?.unwrap_or(4096);
             let threads = a.opt("--threads").map(|v| v.parse()).transpose()?.unwrap_or(32);
             a.done()?;
-            std::fs::create_dir_all(&state)?;
+            let _lock = lock_state(&state, "rfsd mount")?;
             std::fs::create_dir_all(&mnt)?;
             let idx = Index::open(&index)?;
             let gitdirs = (0..idx.n_projects())
