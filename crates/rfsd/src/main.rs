@@ -7,6 +7,14 @@ use rfsd::{blobs::Blobs, fs, import, index::Index, shell};
 
 const USAGE: &str = "usage:
   rfsd import --top <repo client> --manifest <resolved manifest.xml> --index <file> --store <dir> [-j N] [--no-cache]
+              [--prev <index>]      (M5: keep mtimes of entries unchanged against it)
+              [--virtual-repo]      (M5: .git -> .repo/projects/<path>.git, .repo from rfsd checkout)
+  rfsd checkout --index <file> --upper <dir> --top <repo client> [--objects <dir>]
+              [--state <dir>] [--uid N --gid N]   (M5: per-checkout .repo + Git indexes; run unmounted)
+  rfsd sync   --index <cur> --new-index <file> --manifest <m.xml> --top <repo client> --store <dir>
+              --upper <dir> [--state <dir>] [--objects <dir>] [--uid N --gid N] [-j N]
+              (M5: run unmounted after `repo sync -n`; then mount --index <new-index>)
+  rfsd fsmonitor --log <changes.jsonl> --gen N --prefix <project path> 2 <token>   (core.fsmonitor hook)
   rfsd mount  --index <file> --store <dir> --upper <dir> --mnt <dir> [--state <dir>]
               [--uid N --gid N] [--strict-ro] [--no-passthrough] [--threads N]
               [--out-store <dir>]   (M4: store whose CAS holds lazy outputs' blobs)
@@ -86,6 +94,8 @@ fn main() -> Result<()> {
             let store = PathBuf::from(a.req("--store")?);
             let jobs = a.opt("-j").map(|j| j.parse()).transpose()?.unwrap_or(32);
             let cache = !a.flag("--no-cache");
+            let prev = a.opt("--prev").map(PathBuf::from);
+            let virtual_repo = a.flag("--virtual-repo");
             a.done()?;
             let s = import::import(&import::Options {
                 top: &top,
@@ -94,17 +104,132 @@ fn main() -> Result<()> {
                 store: &store,
                 jobs,
                 cache,
+                prev: prev.as_deref(),
+                virtual_repo,
+                revisions: None,
             })?;
             println!(
-                "rfsd import: {} projects ({} skipped, {} unchanged from the listing cache), {} entries ({} converted by .gitattributes), {:.1} s -> {}",
+                "rfsd import: {} projects ({} skipped, {} unchanged from the listing cache), {} entries ({} converted by .gitattributes, {} with mtime kept), {:.1} s -> {}",
                 s.projects,
                 s.skipped,
                 s.cached,
                 s.entries,
                 s.converted,
+                s.kept,
                 s.secs,
                 index.display()
             );
+        }
+        "checkout" => {
+            let index = PathBuf::from(a.req("--index")?);
+            let upper = PathBuf::from(a.req("--upper")?);
+            let top = PathBuf::from(a.req("--top")?);
+            let objects = a.opt("--objects").map(PathBuf::from);
+            let state = a
+                .opt("--state")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("{}.state", upper.display())));
+            let uid = a
+                .opt("--uid")
+                .map(|v| v.parse())
+                .transpose()?
+                .or(env_u32("SUDO_UID"))
+                .unwrap_or(0);
+            let gid = a
+                .opt("--gid")
+                .map(|v| v.parse())
+                .transpose()?
+                .or(env_u32("SUDO_GID"))
+                .unwrap_or(0);
+            a.done()?;
+            let rfsd = std::env::current_exe()?;
+            std::fs::create_dir_all(&upper)?;
+            let upper = std::fs::canonicalize(&upper)?;
+            std::fs::create_dir_all(&state)?;
+            let log = std::fs::canonicalize(&state)?.join("changes.jsonl");
+            let s = rfsd::git::checkout(&rfsd::git::CheckoutOptions {
+                index: &index,
+                upper: &upper,
+                top: &top,
+                objects: objects.as_deref(),
+                log: &log,
+                rfsd: &rfsd,
+                uid,
+                gid,
+                only: None,
+                keep_index: &[],
+                set_head: &[],
+            })?;
+            println!(
+                "rfsd checkout: {} projects, {} index entries -> {}/.repo",
+                s.projects,
+                s.entries,
+                upper.display()
+            );
+        }
+        "sync" => {
+            let index = PathBuf::from(a.req("--index")?);
+            let new_index = PathBuf::from(a.req("--new-index")?);
+            let manifest = PathBuf::from(a.req("--manifest")?);
+            let top = PathBuf::from(a.req("--top")?);
+            let store = PathBuf::from(a.req("--store")?);
+            let upper = std::fs::canonicalize(a.req("--upper")?)?;
+            let state = a
+                .opt("--state")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("{}.state", upper.display())));
+            let objects = a.opt("--objects").map(PathBuf::from);
+            let uid = a
+                .opt("--uid")
+                .map(|v| v.parse())
+                .transpose()?
+                .or(env_u32("SUDO_UID"))
+                .unwrap_or(0);
+            let gid = a
+                .opt("--gid")
+                .map(|v| v.parse())
+                .transpose()?
+                .or(env_u32("SUDO_GID"))
+                .unwrap_or(0);
+            let jobs = a.opt("-j").map(|j| j.parse()).transpose()?.unwrap_or(32);
+            a.done()?;
+            let s = rfsd::sync::sync(&rfsd::sync::Options {
+                index: &index,
+                new_index: &new_index,
+                manifest: &manifest,
+                top: &top,
+                store: &store,
+                upper: &upper,
+                state: &state,
+                objects: objects.as_deref(),
+                uid,
+                gid,
+                jobs,
+            })?;
+            for (p, r) in &s.kept {
+                eprintln!("rfsd sync: kept {p} at its old commit: {r}");
+            }
+            println!(
+                "rfsd sync: {} projects moved, {} unchanged, {} kept; {} entries, {} with mtime kept -> {}",
+                s.swapped.len(),
+                s.unchanged,
+                s.kept.len(),
+                s.entries,
+                s.kept_entries,
+                new_index.display()
+            );
+        }
+        "fsmonitor" => {
+            let log = PathBuf::from(a.req("--log")?);
+            let gen: u64 = a.req("--gen")?.parse()?;
+            let prefix = a.req("--prefix")?;
+            let pos = std::mem::take(&mut a.0);
+            let [version, tok] = pos.as_slice() else {
+                bail!("rfsd fsmonitor: want <version> <token>, got {pos:?}");
+            };
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            rfsd::git::fsmonitor(&log, gen, &prefix, version, tok, &mut out)?;
+            std::io::Write::flush(&mut out)?;
         }
         "mount" => {
             raise_nofile();

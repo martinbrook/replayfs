@@ -3,11 +3,13 @@
 //! Layout (little endian):
 //!
 //! ```text
-//! header    64 bytes   magic "RFSIDX02", n_nodes, n_projects, mtime_ns,
+//! header    64 bytes   magic "RFSIDX03", n_nodes, n_projects, ctime_ns,
 //!                      projects_off, strings_off, strings_len, n_converted
+//! header2   64 bytes   mtimes_off u64, n_mtimes u64, reserved (v3 only)
 //! nodes     n_nodes x 64 bytes, node 0 = root
 //! projects  n_projects x (off u32, len u32): gitdir paths in the string table
 //! converted n_converted x (node u32, blake3 [u8; 32]), sorted by node
+//! mtimes    n_mtimes x u64 (ns); slot 0 is this import's time (v3 only)
 //! strings   names, symlink targets, gitdirs
 //! ```
 //!
@@ -17,8 +19,15 @@
 //! 0  parent u32      4  first_child u32   8  n_children u32
 //! 12 name_off u32    16 name_len u16      18 kind u8   19 flags u8
 //! 20 proj u32        24 size u64          32 oid [u8; 20]
-//! 52 link_off u32    56 link_len u32      60 reserved
+//! 52 link_off u32    56 link_len u32      60 mtime slot u32 (v3)
 //! ```
+//!
+//! M5 (G5): every node has the mtime of the import that last changed it, so a
+//! base swap after `repo sync` leaves unchanged files' mtimes alone and Ninja
+//! reruns only what changed. ctime is the same for every node and is always
+//! the time of *this* import, so no stat-keyed hash-cache entry made against
+//! an older index (whose inode numbers meant other files) can match (M5 risk
+//! M1). `RFSIDX02` files (one time for everything) are still read.
 //!
 //! Flags: 1 = executable, 2 = converted (checkout conversion from
 //! `.gitattributes`: the content is not the Git blob, see the converted
@@ -42,12 +51,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 
-const MAGIC: &[u8; 8] = b"RFSIDX02";
+const MAGIC: &[u8; 8] = b"RFSIDX03";
+const MAGIC_V2: &[u8; 8] = b"RFSIDX02";
 const CONV: usize = 36;
 const F_EXEC: u8 = 1;
 const F_CONVERTED: u8 = 2;
 const F_READONLY: u8 = 4;
-const HEADER: usize = 64;
+const HEADER_V2: usize = 64;
+const HEADER: usize = 128;
 const NODE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +127,8 @@ struct BNode {
     name: Vec<u8>,
     e: Entry,
     children: BTreeMap<Vec<u8>, usize>,
+    /// Kept from the previous index ([`Builder::inherit`]); `None` = new.
+    mtime: Option<u64>,
 }
 
 /// In-memory tree, written out with [`Builder::write`].
@@ -137,6 +150,7 @@ impl Builder {
                 name: Vec::new(),
                 e: Entry::dir(),
                 children: BTreeMap::new(),
+                mtime: None,
             }],
             projects: Vec::new(),
         }
@@ -159,6 +173,7 @@ impl Builder {
             name: name.to_vec(),
             e: Entry::dir(),
             children: BTreeMap::new(),
+            mtime: None,
         });
         self.nodes[parent].children.insert(name.to_vec(), c);
         Ok(c)
@@ -198,6 +213,7 @@ impl Builder {
             name: last.to_vec(),
             e,
             children: BTreeMap::new(),
+            mtime: None,
         });
         self.nodes[cur].children.insert(last.to_vec(), c);
         Ok(())
@@ -220,8 +236,54 @@ impl Builder {
         self.nodes.len() == 1
     }
 
-    /// Write the index atomically to `dest`. All base entries get `mtime_ns`.
-    pub fn write(&self, dest: &Path, mtime_ns: u64) -> Result<()> {
+    /// G5: keep the mtime of every entry that is unchanged against `prev`.
+    /// A file or symlink is unchanged if kind, mode bits, size, OID,
+    /// conversion and link target are all equal (the OID decides content); a
+    /// directory if its set of child names is equal (what a real directory's
+    /// mtime tracks, E5). Returns the number of entries kept.
+    pub fn inherit(&mut self, prev: &Index) -> usize {
+        let mut kept = 0;
+        let mut stack = vec![(0usize, 0u32)];
+        while let Some((b, pi)) = stack.pop() {
+            let pn = prev.node(pi);
+            let n = &self.nodes[b];
+            let same = n.e.kind == pn.kind()
+                && match n.e.kind {
+                    Kind::Dir => {
+                        let r = prev.children(pi);
+                        r.len() == n.children.len()
+                            && r.zip(n.children.keys())
+                                .all(|(c, k)| prev.name(c).as_bytes() == k.as_slice())
+                    }
+                    Kind::File => {
+                        n.e.exec == pn.exec()
+                            && n.e.readonly == pn.readonly()
+                            && n.e.size == pn.size()
+                            && n.e.oid == pn.oid()
+                            && n.e.converted == prev.converted(pi)
+                    }
+                    Kind::Symlink => n.e.link.as_slice() == prev.link(pi).as_bytes(),
+                };
+            if same {
+                self.nodes[b].mtime = Some(prev.mtime_of(pi));
+                kept += 1;
+            }
+            if self.nodes[b].e.kind == Kind::Dir && pn.kind() == Kind::Dir {
+                for (name, &c) in &self.nodes[b].children {
+                    if let Some(pc) = prev.lookup(pi, OsStr::from_bytes(name)) {
+                        stack.push((c, pc));
+                    }
+                }
+            }
+        }
+        kept
+    }
+
+    /// Write the index atomically to `dest`. `now_ns` is every entry's ctime
+    /// and the mtime of every entry not kept by [`Builder::inherit`].
+    pub fn write(&self, dest: &Path, now_ns: u64) -> Result<()> {
+        let mut slots: Vec<u64> = vec![now_ns];
+        let mut slot_of: std::collections::HashMap<u64, u32> = [(now_ns, 0)].into();
         // Breadth-first order: children of each node end up contiguous.
         let mut order = vec![0usize];
         let mut parent = vec![0u32; self.nodes.len()];
@@ -276,6 +338,14 @@ impl Builder {
             rec[32..52].copy_from_slice(&n.e.oid);
             rec[52..56].copy_from_slice(&link_off.to_le_bytes());
             rec[56..60].copy_from_slice(&(n.e.link.len() as u32).to_le_bytes());
+            let slot = match n.mtime {
+                None => 0,
+                Some(m) => *slot_of.entry(m).or_insert_with(|| {
+                    slots.push(m);
+                    (slots.len() - 1) as u32
+                }),
+            };
+            rec[60..64].copy_from_slice(&slot.to_le_bytes());
             nodes.extend_from_slice(&rec);
         }
         let mut projects = Vec::with_capacity(self.projects.len() * 8);
@@ -286,16 +356,20 @@ impl Builder {
             strings.extend_from_slice(b);
         }
         let projects_off = (HEADER + nodes.len()) as u64;
-        let strings_off = projects_off + projects.len() as u64 + converted.len() as u64;
+        let mtimes_off = projects_off + projects.len() as u64 + converted.len() as u64;
+        let mtimes: Vec<u8> = slots.iter().flat_map(|m| m.to_le_bytes()).collect();
+        let strings_off = mtimes_off + mtimes.len() as u64;
         let mut h = [0u8; HEADER];
         h[0..8].copy_from_slice(MAGIC);
         h[8..16].copy_from_slice(&(order.len() as u64).to_le_bytes());
         h[16..24].copy_from_slice(&(self.projects.len() as u64).to_le_bytes());
-        h[24..32].copy_from_slice(&mtime_ns.to_le_bytes());
+        h[24..32].copy_from_slice(&now_ns.to_le_bytes());
         h[32..40].copy_from_slice(&projects_off.to_le_bytes());
         h[40..48].copy_from_slice(&strings_off.to_le_bytes());
         h[48..56].copy_from_slice(&(strings.len() as u64).to_le_bytes());
         h[56..64].copy_from_slice(&((converted.len() / CONV) as u64).to_le_bytes());
+        h[64..72].copy_from_slice(&mtimes_off.to_le_bytes());
+        h[72..80].copy_from_slice(&(slots.len() as u64).to_le_bytes());
 
         let dir = dest.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
@@ -305,6 +379,7 @@ impl Builder {
         f.write_all(&nodes)?;
         f.write_all(&projects)?;
         f.write_all(&converted)?;
+        f.write_all(&mtimes)?;
         f.write_all(&strings)?;
         f.into_inner()?.sync_all()?;
         fs::rename(&tmp, dest)?;
@@ -315,9 +390,12 @@ impl Builder {
 /// Read-only view of an index file.
 pub struct Index {
     map: Mmap,
+    header: usize,
     n: u32,
     n_projects: u32,
-    mtime_ns: u64,
+    ctime_ns: u64,
+    mtimes_off: usize,
+    n_mtimes: usize,
     projects_off: usize,
     converted_off: usize,
     n_converted: usize,
@@ -374,35 +452,59 @@ impl Index {
     pub fn open(path: &Path) -> Result<Index> {
         let f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let map = unsafe { Mmap::map(&f)? };
-        if map.len() < HEADER || &map[0..8] != MAGIC {
-            bail!("{}: not an rfsd index", path.display());
-        }
+        let header = match map.get(0..8) {
+            Some(m) if m == MAGIC && map.len() >= HEADER => HEADER,
+            Some(m) if m == MAGIC_V2 && map.len() >= HEADER_V2 => HEADER_V2,
+            _ => bail!("{}: not an rfsd index", path.display()),
+        };
         let n = u64_at(&map, 8);
         let n_projects = u64_at(&map, 16);
-        let mtime_ns = u64_at(&map, 24);
+        let ctime_ns = u64_at(&map, 24);
         let projects_off = u64_at(&map, 32) as usize;
         let strings_off = u64_at(&map, 40) as usize;
         let strings_len = u64_at(&map, 48) as usize;
         let n_converted = u64_at(&map, 56) as usize;
         let converted_off = projects_off + n_projects as usize * 8;
+        let (mtimes_off, n_mtimes) = if header == HEADER {
+            (u64_at(&map, 64) as usize, u64_at(&map, 72) as usize)
+        } else {
+            (converted_off + n_converted * CONV, 0)
+        };
         if n == 0
             || n > u32::MAX as u64 / 2
-            || HEADER + n as usize * NODE != projects_off
-            || converted_off + n_converted * CONV != strings_off
+            || header + n as usize * NODE != projects_off
+            || converted_off + n_converted * CONV != mtimes_off
+            || (header == HEADER && n_mtimes == 0)
+            || mtimes_off + n_mtimes * 8 != strings_off
             || strings_off + strings_len != map.len()
         {
             bail!("{}: corrupt index header", path.display());
         }
-        Ok(Index {
+        let idx = Index {
             map,
+            header,
             n: n as u32,
             n_projects: n_projects as u32,
-            mtime_ns,
+            ctime_ns,
+            mtimes_off,
+            n_mtimes,
             projects_off,
             converted_off,
             n_converted,
             strings_off,
-        })
+        };
+        if (0..idx.n).any(|i| idx.slot(i) as usize >= n_mtimes.max(1)) {
+            bail!("{}: corrupt mtime slot", path.display());
+        }
+        Ok(idx)
+    }
+
+    fn slot(&self, i: u32) -> u32 {
+        if self.n_mtimes == 0 {
+            0
+        } else {
+            u32_at(self.node(i).rec, 60)
+        }
     }
 
     pub fn len(&self) -> u32 {
@@ -413,12 +515,23 @@ impl Index {
         false
     }
 
-    pub fn mtime_ns(&self) -> u64 {
-        self.mtime_ns
+    /// Time of this import: every node's ctime, and the mtime of every node
+    /// the import changed.
+    pub fn ctime_ns(&self) -> u64 {
+        self.ctime_ns
+    }
+
+    /// mtime of node `i` (G5).
+    pub fn mtime_of(&self, i: u32) -> u64 {
+        if self.n_mtimes == 0 {
+            return self.ctime_ns;
+        }
+        let o = self.mtimes_off + self.slot(i) as usize * 8;
+        u64_at(&self.map, o)
     }
 
     pub fn node(&self, i: u32) -> Node<'_> {
-        let o = HEADER + i as usize * NODE;
+        let o = self.header + i as usize * NODE;
         Node {
             rec: &self.map[o..o + NODE],
         }
@@ -552,7 +665,8 @@ mod tests {
         let f = t.path().join("idx");
         b.write(&f, 42).unwrap();
         let i = Index::open(&f).unwrap();
-        assert_eq!(i.mtime_ns(), 42);
+        assert_eq!(i.ctime_ns(), 42);
+        assert!((0..i.len()).all(|n| i.mtime_of(n) == 42));
         assert_eq!(i.project(0).unwrap(), Path::new("/g/a.git"));
         let a = i.lookup(0, OsStr::new("a")).unwrap();
         let names: Vec<_> = i.children(a).map(|c| i.name(c).to_owned()).collect();
@@ -570,5 +684,49 @@ mod tests {
         assert!(i.node(cv).readonly() && !i.node(cv).exec());
         assert_eq!(i.converted(c), None);
         assert!(i.resolve(Path::new("top/x")).is_none());
+    }
+
+    #[test]
+    fn inherit_keeps_unchanged_mtimes() {
+        let t = tempfile::tempdir().unwrap();
+        let build = |c: u8, extra: bool| {
+            let mut b = Builder::new();
+            b.add_project("/g/a.git".into());
+            b.insert(b"a/same.c", file(3, 1)).unwrap();
+            b.insert(b"a/changed.c", file(3, c)).unwrap();
+            b.insert(b"d/x", file(1, 9)).unwrap();
+            if extra {
+                b.insert(b"d/new", file(1, 8)).unwrap();
+            }
+            b.insert(b"l", Entry::symlink(b"a/same.c")).unwrap();
+            b
+        };
+        let f1 = t.path().join("i1");
+        build(2, false).write(&f1, 100).unwrap();
+        let i1 = Index::open(&f1).unwrap();
+        let mut b2 = build(3, true);
+        let kept = b2.inherit(&i1);
+        let f2 = t.path().join("i2");
+        b2.write(&f2, 200).unwrap();
+        let i2 = Index::open(&f2).unwrap();
+        let m = |p: &str| i2.mtime_of(i2.resolve(Path::new(p)).unwrap());
+        assert_eq!(m("a/same.c"), 100);
+        assert_eq!(m("a"), 100); // same names
+        assert_eq!(m("l"), 100);
+        assert_eq!(m("a/changed.c"), 200);
+        assert_eq!(m("d"), 200); // gained a name
+        assert_eq!(m("d/x"), 100);
+        assert_eq!(m("d/new"), 200);
+        assert_eq!(i2.ctime_ns(), 200);
+        assert_eq!(kept, 5); // root, a, a/same.c, d/x, l
+                             // A third generation keeps both older times.
+        let mut b3 = build(3, true);
+        b3.inherit(&i2);
+        let f3 = t.path().join("i3");
+        b3.write(&f3, 300).unwrap();
+        let i3 = Index::open(&f3).unwrap();
+        let m3 = |p: &str| i3.mtime_of(i3.resolve(Path::new(p)).unwrap());
+        assert_eq!((m3("a/same.c"), m3("a/changed.c"), m3("d")), (100, 200, 200));
+        assert_eq!(i3.ctime_ns(), 300);
     }
 }

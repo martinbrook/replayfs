@@ -91,7 +91,7 @@ fn git(gitdir: &Path) -> Command {
     c
 }
 
-fn resolve_rev(gitdir: &Path, rev: &str) -> Result<String> {
+pub fn resolve_rev(gitdir: &Path, rev: &str) -> Result<String> {
     if rev.len() == 40 && unhex20(rev).is_some() {
         return Ok(rev.to_string());
     }
@@ -111,6 +111,60 @@ fn resolve_rev(gitdir: &Path, rev: &str) -> Result<String> {
 struct Listed {
     entries: Vec<(Vec<u8>, Entry)>,
     converted: usize,
+}
+
+/// One project as imported (written next to the index as
+/// `<index>.projects.json`, read by `rfsd checkout` and `rfsd sync`).
+#[derive(Debug, Clone)]
+pub struct Imported {
+    pub name: String,
+    pub path: String,
+    pub commit: String,
+    pub gitdir: PathBuf,
+}
+
+pub fn projects_file(index: &Path) -> PathBuf {
+    let mut s = index.as_os_str().to_owned();
+    s.push(".projects.json");
+    PathBuf::from(s)
+}
+
+pub fn write_projects(index: &Path, ps: &[Imported]) -> Result<()> {
+    let v: Vec<serde_json::Value> = ps
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name, "path": p.path, "commit": p.commit,
+                "gitdir": p.gitdir.to_string_lossy(),
+            })
+        })
+        .collect();
+    let f = projects_file(index);
+    let tmp = f.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
+    std::fs::rename(&tmp, &f)?;
+    Ok(())
+}
+
+pub fn read_projects(index: &Path) -> Result<Vec<Imported>> {
+    let f = projects_file(index);
+    let v: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&f).with_context(|| f.display().to_string())?)?;
+    v.iter()
+        .map(|p| {
+            let s = |k: &str| {
+                p[k].as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow!("{}: missing {k}", f.display()))
+            };
+            Ok(Imported {
+                name: s("name")?,
+                path: s("path")?,
+                commit: s("commit")?,
+                gitdir: PathBuf::from(s("gitdir")?),
+            })
+        })
+        .collect()
 }
 
 /// Run `cmd` feeding `input` on stdin from a thread (so large outputs can't
@@ -292,7 +346,8 @@ impl ListCache {
 
     fn key(&self, gitdir: &Path, commit: &str, prefix: &str) -> PathBuf {
         let mut h = blake3::Hasher::new();
-        h.update(b"rfs import listing v1\0");
+        // v2 (M5): symlink and gitlink entries carry their OID.
+        h.update(b"rfs import listing v2\0");
         h.update(&self.git_version);
         for part in [commit.as_bytes(), prefix.as_bytes(), &conversion_inputs(gitdir)] {
             h.update(&(part.len() as u64).to_le_bytes());
@@ -386,18 +441,18 @@ fn list_cached(
     prefix: &str,
     cas: &Cas,
     cache: Option<&ListCache>,
-) -> Result<(Listed, bool)> {
+) -> Result<(Listed, bool, String)> {
     let commit = resolve_rev(gitdir, rev)?;
     let Some(c) = cache else {
-        return Ok((list_project(gitdir, &commit, proj, prefix, cas)?, false));
+        return Ok((list_project(gitdir, &commit, proj, prefix, cas)?, false, commit));
     };
     let f = c.key(gitdir, &commit, prefix);
     if let Some(l) = c.load(&f, proj, cas) {
-        return Ok((l, true));
+        return Ok((l, true, commit));
     }
     let l = list_project(gitdir, &commit, proj, prefix, cas)?;
     c.store(&f, &l)?;
-    Ok((l, false))
+    Ok((l, false, commit))
 }
 
 fn list_project(gitdir: &Path, commit: &str, proj: u32, prefix: &str, cas: &Cas) -> Result<Listed> {
@@ -458,8 +513,15 @@ fn list_project(gitdir: &Path, commit: &str, proj: u32, prefix: &str, cas: &Cas)
                 links.push((entries.len(), oid));
                 entries.push((full, Entry::symlink(b"")));
             }
-            // Submodule (gitlink): an empty directory, as repo leaves it.
-            "160000" => entries.push((full, Entry::dir())),
+            // Submodule (gitlink): an empty directory, as repo leaves it. The
+            // commit OID is kept for the generated Git index (M5 G3): a
+            // directory with a nonzero OID is a gitlink.
+            "160000" => {
+                let mut e = Entry::dir();
+                e.oid = unhex20(oid).ok_or_else(|| anyhow!("bad oid {oid}"))?;
+                e.proj = proj;
+                entries.push((full, e))
+            }
             m => bail!("{}: unknown mode {m}", gitdir.display()),
         }
     }
@@ -482,6 +544,7 @@ fn list_project(gitdir: &Path, commit: &str, proj: u32, prefix: &str, cas: &Cas)
             cat.finish()?;
             let mut e = Entry::symlink(&t);
             e.proj = proj;
+            e.oid = oid; // for the generated Git index (M5 G3)
             entries[i].1 = e;
         }
     }
@@ -527,6 +590,8 @@ pub struct Summary {
     pub entries: usize,
     /// Projects whose listing came from the listing cache.
     pub cached: usize,
+    /// Entries whose mtime was kept from `--prev`.
+    pub kept: usize,
     pub secs: f64,
 }
 
@@ -539,6 +604,16 @@ pub struct Options<'a> {
     pub jobs: usize,
     /// Reuse listings of unchanged projects from `<store>/importcache`.
     pub cache: bool,
+    /// M5 G5: the previous base; unchanged entries keep its mtimes.
+    pub prev: Option<&'a Path>,
+    /// M5 G1: `.repo` is a directory that `rfsd checkout` fills in the upper
+    /// layer, and `<project>/.git` is a relative symlink to
+    /// `.repo/projects/<path>.git` (repo's own layout). Off: M3's absolute
+    /// symlinks into the source client (D10).
+    pub virtual_repo: bool,
+    /// Per project path, a revision that replaces the manifest's (`rfsd
+    /// sync` keeps a dirty project at its old commit, G6).
+    pub revisions: Option<&'a std::collections::HashMap<String, String>>,
 }
 
 pub fn import(o: &Options) -> Result<Summary> {
@@ -556,6 +631,10 @@ pub fn import(o: &Options) -> Result<Summary> {
     let mut todo = Vec::new();
     for p in projects {
         let path = clean_rel(&p.path)?;
+        let mut p = p;
+        if let Some(r) = o.revisions.and_then(|m| m.get(&path)) {
+            p.revision = r.clone();
+        }
         let gitdir = o.top.join(".repo/projects").join(format!("{path}.git"));
         if !gitdir.is_dir() {
             eprintln!("rfsd import: skipping {path}: no {}", gitdir.display());
@@ -574,20 +653,21 @@ pub fn import(o: &Options) -> Result<Summary> {
     let next = AtomicUsize::new(0);
     let times: Mutex<Vec<(f64, usize, String)>> = Mutex::new(Vec::new());
     let t_list = Instant::now();
-    let results: Mutex<Vec<Option<Result<Listed>>>> = Mutex::new((0..todo.len()).map(|_| None).collect());
+    type Slot = Option<Result<(Listed, String)>>;
+    let results: Mutex<Vec<Slot>> = Mutex::new((0..todo.len()).map(|_| None).collect());
     std::thread::scope(|s| {
         for _ in 0..o.jobs.max(1) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some((p, path, gitdir)) = todo.get(i) else { break };
                 let t = Instant::now();
-                let r = list_cached(gitdir, &p.revision, i as u32, path, &cas, cache.as_ref()).map(|(l, hit)| {
+                let r = list_cached(gitdir, &p.revision, i as u32, path, &cas, cache.as_ref()).map(|(l, hit, c)| {
                     if hit {
                         cached.fetch_add(1, Ordering::Relaxed);
                     }
-                    l
+                    (l, c)
                 });
-                let n = r.as_ref().map(|l| l.entries.len()).unwrap_or(0);
+                let n = r.as_ref().map(|l| l.0.entries.len()).unwrap_or(0);
                 times.lock().unwrap().push((t.elapsed().as_secs_f64(), n, path.clone()));
                 results.lock().unwrap()[i] = Some(r);
             });
@@ -607,19 +687,31 @@ pub fn import(o: &Options) -> Result<Summary> {
     }
     let t_build = Instant::now();
     let mut converted = 0;
+    let mut imported = Vec::with_capacity(todo.len());
     for (i, r) in results.into_inner().unwrap().into_iter().enumerate() {
         let (p, path, gitdir) = &todo[i];
-        let listed = r.unwrap().with_context(|| format!("project {}", p.name))?;
+        let (listed, commit) = r.unwrap().with_context(|| format!("project {}", p.name))?;
         converted += listed.converted;
         b.insert(path.as_bytes(), Entry::dir())?;
         for (fp, e) in listed.entries {
             b.insert(&fp, e)?;
         }
-        let gd = std::fs::canonicalize(gitdir)?;
+        let target = if o.virtual_repo {
+            let depth = path.split('/').count();
+            PathBuf::from(format!("{}.repo/projects/{path}.git", "../".repeat(depth)))
+        } else {
+            std::fs::canonicalize(gitdir)?
+        };
         b.insert(
             format!("{path}/.git").as_bytes(),
-            Entry::symlink(gd.as_os_str().as_bytes()),
+            Entry::symlink(target.as_os_str().as_bytes()),
         )?;
+        imported.push(Imported {
+            name: p.name.clone(),
+            path: path.clone(),
+            commit,
+            gitdir: gitdir.clone(),
+        });
     }
     for (p, path, _) in &todo {
         for (src, dest) in &p.copyfiles {
@@ -640,15 +732,35 @@ pub fn import(o: &Options) -> Result<Summary> {
             b.insert(dest.as_bytes(), Entry::symlink(t.as_os_str().as_bytes()))?;
         }
     }
-    let repo = std::fs::canonicalize(o.top.join(".repo"))?;
-    b.insert(b".repo", Entry::symlink(repo.as_os_str().as_bytes()))?;
+    if o.virtual_repo {
+        b.insert(b".repo", Entry::dir())?;
+    } else {
+        let repo = std::fs::canonicalize(o.top.join(".repo"))?;
+        b.insert(b".repo", Entry::symlink(repo.as_os_str().as_bytes()))?;
+    }
     if b.get(b"out").is_none() {
         b.insert(b"out", Entry::dir())?;
     }
     eprintln!("rfsd import: tree build {:.1} s", t_build.elapsed().as_secs_f64());
     let t_write = Instant::now();
+    let kept = match o.prev {
+        Some(p) => {
+            let prev = crate::index::Index::open(p)?;
+            let k = b.inherit(&prev);
+            eprintln!(
+                "rfsd import: {k} of {} entries unchanged against {} (mtime kept)",
+                b.len(),
+                p.display()
+            );
+            k
+        }
+        None => 0,
+    };
+    // Every entry's ctime is this time (M5 risk M1), so it must be later than
+    // any time the previous index handed out.
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
     b.write(o.index, now)?;
+    write_projects(o.index, &imported)?;
     eprintln!("rfsd import: index write {:.1} s", t_write.elapsed().as_secs_f64());
     Ok(Summary {
         projects: todo.len(),
@@ -656,6 +768,7 @@ pub fn import(o: &Options) -> Result<Summary> {
         skipped,
         entries: b.len(),
         cached: cached.into_inner(),
+        kept,
         secs: t0.elapsed().as_secs_f64(),
     })
 }

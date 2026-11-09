@@ -114,6 +114,10 @@ struct Open {
     /// A CAS blob (base file or lazy output, read-only).
     base: bool,
     _backing: Option<Arc<Backing>>,
+    /// Path of a write open, logged again on release (M5 G4: writes go
+    /// through passthrough unseen, so the fsmonitor hook pairs `wopen` and
+    /// `wclose` lines by `fh` and reports a path while it is open).
+    wpath: Option<PathBuf>,
 }
 
 /// What a passthrough backing reads: a CAS blob (immutable) or one upper
@@ -411,9 +415,17 @@ impl RfsFs {
                 }
             });
         }
+        let mut changes = open_log(&cfg.changes)?;
+        // M5 G4: tells the fsmonitor hook that handles of an earlier mount
+        // (also one that crashed without logging their release) are gone.
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        changes.write_all(format!("{{\"t\":{t},\"op\":\"mount\"}}\n").as_bytes())?;
         Ok(RfsFs {
             journal: Mutex::new(open_log(&cfg.journal)?),
-            changes: Mutex::new(open_log(&cfg.changes)?),
+            changes: Mutex::new(changes),
             idx,
             blobs,
             cfg,
@@ -551,7 +563,10 @@ impl RfsFs {
 
     fn base_attr(&self, ino: u64, i: u32) -> FileAttr {
         let n = self.idx.node(i);
-        let t = UNIX_EPOCH + Duration::from_nanos(self.idx.mtime_ns());
+        // G5: per-entry mtime; ctime is this index's import time for every
+        // entry (M5 risk M1: no hash-cache entry from an older index matches).
+        let t = UNIX_EPOCH + Duration::from_nanos(self.idx.mtime_of(i));
+        let ct = UNIX_EPOCH + Duration::from_nanos(self.idx.ctime_ns());
         let (kind, perm) = match n.kind() {
             Kind::Dir => (FileType::Directory, 0o755),
             Kind::Symlink => (FileType::Symlink, 0o777),
@@ -566,8 +581,8 @@ impl RfsFs {
             blocks: n.size().div_ceil(512),
             atime: t,
             mtime: t,
-            ctime: t,
-            crtime: t,
+            ctime: ct,
+            crtime: ct,
             kind,
             perm,
             // 1 for directories too: tells find(1) not to use the leaf
@@ -671,6 +686,10 @@ impl RfsFs {
     }
 
     fn log_change(&self, req: &Request, op: &str, p: &Path) {
+        self.log_change_fh(req, op, p, None)
+    }
+
+    fn log_change_fh(&self, req: &Request, op: &str, p: &Path, fh: Option<u64>) {
         // out/ is the build's own output (M4: it lives in rfsd now); the
         // change log is for source-tree writes (M3 decision 3). Counted only,
         // unless --log-out.
@@ -678,14 +697,21 @@ impl RfsFs {
             self.unlogged.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let line = serde_json::json!({
+        let mut line = serde_json::json!({
             "t": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
             "op": op,
             "path": p.to_string_lossy(),
             "pid": req.pid(),
             "comm": comm(req.pid()),
         });
-        let _ = writeln!(self.changes.lock().unwrap(), "{line}");
+        if let Some(fh) = fh {
+            line["fh"] = fh.into();
+        }
+        // One write(2) per line, so a reader (the fsmonitor hook) never sees
+        // two lines interleaved; it ignores a trailing partial line.
+        let mut buf = line.to_string().into_bytes();
+        buf.push(b'\n');
+        let _ = self.changes.lock().unwrap().write_all(&buf);
     }
 
     fn check_writable(&self, req: &Request, op: &str, p: &Path) -> Result<(), Errno> {
@@ -1388,6 +1414,7 @@ impl Filesystem for RfsFs {
                 return Err(Errno::EXDEV);
             }
             self.check_writable(req, "rename", &spath)?;
+            self.log_change(req, "rename_to", &dpath);
             self.copy_up(req, &spath, &ssrc)?;
             let dparent = dpath.parent().unwrap_or(Path::new("")).to_owned();
             self.ensure_upper_dir(&dparent).map_err(err)?;
@@ -1455,10 +1482,12 @@ impl Filesystem for RfsFs {
         let write = f & libc::O_ACCMODE != libc::O_RDONLY || f & libc::O_TRUNC != 0;
         // (own fd for a write open, path the backing reads, blob?, keep
         // cache, upper file's (dev, ino) from the lookup's stat)
+        let mut wpath = None;
         let r = (|| -> Result<OpenPlan, Errno> {
             let (path, src) = self.lookup_ino(ino.0)?;
             let up = self.cfg.upper.join(&path);
             if write {
+                wpath = Some(path.clone());
                 self.copy_up(req, &path, &src)?;
                 if let Src::Upper(_) = src {
                     self.check_writable(req, "open_write", &path)?;
@@ -1536,6 +1565,9 @@ impl Filesystem for RfsFs {
             // uncached, and what the kernel held is dropped.
             self.add_writer(ino.0);
             self.inval(ino.0);
+            if let Some(p) = &wpath {
+                self.log_change_fh(req, "wopen", p, Some(fh));
+            }
         }
         let flags = if keep && b.is_none() {
             FopenFlags::FOPEN_KEEP_CACHE
@@ -1550,6 +1582,7 @@ impl Filesystem for RfsFs {
                 file,
                 base,
                 _backing: b.clone(),
+                wpath: wpath.filter(|_| write),
             },
         );
         match b {
@@ -1617,7 +1650,7 @@ impl Filesystem for RfsFs {
 
     fn release(
         &self,
-        _req: &Request,
+        req: &Request,
         _ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
@@ -1628,6 +1661,9 @@ impl Filesystem for RfsFs {
         let _op = self.op(15);
         let o = self.files.lock().unwrap().remove(&fh.0);
         if let Some(o) = o.filter(|o| o.writer) {
+            if let Some(p) = &o.wpath {
+                self.log_change_fh(req, "wclose", p, Some(fh.0));
+            }
             let last = {
                 let mut w = self.writers.lock().unwrap();
                 let n = w.get_mut(&o.ino).map(|n| {
@@ -1832,8 +1868,10 @@ impl Filesystem for RfsFs {
         reply: ReplyCreate,
     ) {
         let _op = self.op(26);
+        let mut wpath = None;
         let r = (|| -> Result<(u64, File, Metadata, PathBuf), Errno> {
             let cpath = self.prepare_create(req, "create", parent.0, name)?;
+            wpath = Some(cpath.clone());
             let up = self.cfg.upper.join(&cpath);
             let file = sys_open(&up, (flags & !libc::O_NOCTTY) | libc::O_CREAT, mode & !umask & 0o7777).map_err(err)?;
             lchown(&up, req.uid(), req.gid()).map_err(err)?;
@@ -1847,6 +1885,9 @@ impl Filesystem for RfsFs {
                 let writer = flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0;
                 if writer {
                     self.add_writer(ino);
+                    if let Some(p) = &wpath {
+                        self.log_change_fh(req, "wopen", p, Some(fh));
+                    }
                 }
                 let b = self.backing(
                     ino,
@@ -1862,6 +1903,7 @@ impl Filesystem for RfsFs {
                         file: Arc::new(file),
                         base: false,
                         _backing: b.clone(),
+                        wpath: wpath.filter(|_| writer),
                     },
                 );
                 let a = Self::upper_attr(ino, &m);
