@@ -21,6 +21,9 @@ PROJ=${PROJ:-frameworks/base}
 RFSD=$ROOT/target/release/rfsd
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 U=${SUDO_USER:?run with sudo from the user who owns TOP}
+# sudo resets PATH; the user's cargo usually lives in ~/.cargo/bin.
+UHOME=$(getent passwd "$U" | cut -d: -f6)
+PATH=$UHOME/.cargo/bin:$UHOME/bin:$PATH
 asuser() { sudo -u "$U" -H env PATH="$PATH" "$@"; }
 (cd "$ROOT" && asuser cargo build --release -q -p rfsd)
 mkdir -p "$WORK"
