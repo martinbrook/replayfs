@@ -304,6 +304,9 @@ fn refresh_gitdir(
 ) -> Result<()> {
     git_cfg(gd, &["core.fsmonitor", &hook_cmd(o, idx.ctime_ns(), &p.path)])?;
     git_cfg(gd, &["core.untrackedCache", "true"])?;
+    // Newer Git (seen with 2.56) treats a FUSE mount as a remote filesystem
+    // and disables fsmonitor there unless this is set; 2.43 ignores it.
+    git_cfg(gd, &["fsmonitor.allowRemote", "true"])?;
     git_cfg(gd, &["rfs.checkout", "true"])?;
     if o.keep_index.contains(&p.path) && gd.join("index").exists() {
         s.kept_indexes += 1;

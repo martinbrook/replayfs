@@ -38,7 +38,7 @@ unmount() {
 }
 trap unmount EXIT
 mount_rfsd() { # index
-  "$RFSD" mount --index "$1" --store "$WORK/store" --upper "$WORK/upper" --mnt "$MNT" \
+  "$RFSD" mount --index "$1" --store "$WORK/store" --upper "$WORK/upper" --mnt "$MNT" --uid 0 --gid 0 \
     --threads 4 ${RFSD_ARGS:-} 2>>"$WORK/rfsd.log" &
   PID=$!
   for _ in $(seq 100); do mountpoint -q "$MNT" && return 0; sleep 0.05; done

@@ -74,6 +74,15 @@ Found while building:
 - Git takes `index.lock` and rewrites the index on most `git status` runs,
   so the change log now has lines under `.repo/`. The "0 source-tree writes"
   checks of V3/W4 must exclude `.repo/` from now on.
+- The Git index holds the uid/gid rfsd reports, so `rfsd checkout` and
+  `rfsd mount` must get the same `--uid/--gid` (both default to
+  `SUDO_UID`/`SUDO_GID`). With a mismatch Git sees every file as changed
+  and re-reads all content (still correct, just slow): the first CI run of
+  X1 hit this.
+- Git 2.56 (the CI runner's) treats the FUSE mount as a remote filesystem
+  and turns fsmonitor off ("incompatible with fsmonitor"); checkout sets
+  `fsmonitor.allowRemote=true` (guess that this is the knob for the hook on
+  Linux; CI tells). 2.43 (VM) has no such check.
 - `git status` still reads `.gitignore` files (and `.gitattributes` for
   some paths): X1 allows exactly those blob fetches.
 
