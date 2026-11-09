@@ -262,4 +262,54 @@ P
 pass "sync refused while mounted"
 pass "sync: proj moved (edits kept, status = moved clone), 2 projects kept; 0 blobs; mtimes kept/renewed; all ctimes new"
 unmount
+
+echo "== 6. blobless, depth-1 object store (G2) and sync with it"
+# A store per project as `git clone --bare --filter=blob:none --depth 1`
+# makes it from a server; the client stands in for the server.
+OBJ=$WORK/objects
+names() { python3 - "$1" <<'P'
+import json, sys
+for p in json.load(open(sys.argv[1])): print(p["name"], p["path"])
+P
+}
+names "$WORK/index2.projects.json" > "$WORK/names"
+while read -r name path; do
+  git -C "$C/.repo/projects/$path.git" config uploadpack.allowFilter true
+  git -C "$C/.repo/projects/$path.git" config uploadpack.allowAnySHA1InWant true
+  git clone -q --bare --filter=blob:none --depth 1 --no-tags "file://$C/.repo/projects/$path.git" "$OBJ/$name.git"
+done < "$WORK/names"
+# Fresh checkout at index2 (where sync kept two projects at older commits,
+# which the depth-1 store lacks: Git fetches them from the promisor).
+rm -rf "$WORK/upper" "$WORK/upper.state"
+"$RFSD" checkout --index "$WORK/index2" --upper "$WORK/upper" --top "$C" --objects "$OBJ" --uid 0 --gid 0 >/dev/null
+for p in proj extra/lib/nested; do
+  [ -f "$WORK/upper/.repo/projects/$p.git/shallow" ] || fail "$p: shallow list not taken from the store"
+done
+[ "$(git --git-dir="$WORK/upper/.repo/projects/proj.git" config remote.origin.promisor)" = true ] || fail "promisor config"
+mount_rfsd "$WORK/index2"
+NB=$(find "$OBJ" -path '*/objects/*' -type f | wc -l)
+for p in proj extra/lib/nested; do
+  [ -z "$(st "$MNT/$p")" ] || fail "$p: status not clean on the blobless store: $(st "$MNT/$p")"
+done
+git -C "$MNT/proj" log --oneline | grep -q . || fail "log on a shallow store"
+[ "$(git -C "$MNT/proj" show HEAD:VERSION2)" = 2 ] || fail "blob fetched on demand from the promisor"
+echo edit >> "$MNT/proj/README"; git -C "$MNT/proj" commit -qam local-in-blobless
+[ "$(git -C "$MNT/proj" log -1 --format=%s)" = local-in-blobless ] || fail "commit on a blobless store"
+git -C "$MNT/proj" reset -q --hard HEAD~1
+unmount
+up proj src/third.c 'int y;'
+H2=$(git --git-dir="$C/.repo/projects/proj.git" rev-parse main)
+S0=$(du -sb "$OBJ/m0/proj.git" | cut -f1)
+git --git-dir="$OBJ/m0/proj.git" fetch -q --filter=blob:none --depth 1 origin "+$H2:refs/rfs/new"
+S1=$(du -sb "$OBJ/m0/proj.git" | cut -f1)
+"$RFSD" sync --index "$WORK/index2" --new-index "$WORK/index3" --manifest "$WORK/manifest.xml" --top "$C" \
+  --store "$WORK/store" --upper "$WORK/upper" --objects "$OBJ" --uid 0 --gid 0 -j 4 | tee "$WORK/sync3.out"
+grep -q '3 projects moved, 0 unchanged, 0 kept' "$WORK/sync3.out" || fail "sync with the blobless store"
+mount_rfsd "$WORK/index3"
+[ "$(git -C "$MNT/proj" rev-parse HEAD)" = "$H2" ] || fail "HEAD after sync on the blobless store"
+[ -z "$(st "$MNT/proj")" ] || fail "status after sync on the blobless store: $(st "$MNT/proj")"
+[ "$(cat "$MNT/proj/src/third.c")" = 'int y;' ] || fail "new file after sync"
+git -C "$MNT/proj" log --oneline -1 >/dev/null || fail "log after sync (shallow list refreshed?)"
+pass "blobless depth-1 store: clean status, log, on-demand blob, commit; fetch of $((S1 - S0)) bytes (commits+trees) then sync"
+unmount
 echo "PASS: M5 X1"

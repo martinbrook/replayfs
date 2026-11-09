@@ -199,7 +199,8 @@ fn symlink_force(target: &Path, link: &Path) -> Result<()> {
 /// shares them); `objects` -> `objects`; HEAD detached at `commit`.
 fn make_gitdir(src: &Path, dest: &Path, objects: &Path, commit: &str) -> Result<()> {
     std::fs::create_dir_all(dest)?;
-    for f in ["config", "packed-refs", "description", "shallow"] {
+    // `shallow` comes from the object store, not the source (store_config).
+    for f in ["config", "packed-refs", "description"] {
         if src.join(f).is_file() {
             std::fs::copy(src.join(f), dest.join(f))?;
         }
@@ -239,6 +240,71 @@ fn move_head(gd: &Path, commit: &str) -> Result<()> {
             }
         }
         None => std::fs::write(gd.join("HEAD"), format!("{commit}\n"))?,
+    }
+    Ok(())
+}
+
+/// What a gitdir must share with its object store (G2) beyond `objects`:
+/// the store's `shallow` list (a depth-limited store: Git must not look for
+/// parents it does not have) and its promisor remote (a blobless store:
+/// blobs Git needs are fetched on demand into the store). Refreshed on every
+/// checkout and sync, since a fetch into the store moves both.
+fn store_config(objects: &Path, gd: &Path) -> Result<()> {
+    let Some(store) = objects.parent() else { return Ok(()) };
+    match std::fs::read(store.join("shallow")) {
+        Ok(b) => std::fs::write(gd.join("shallow"), b)?,
+        Err(_) => {
+            let _ = std::fs::remove_file(gd.join("shallow"));
+        }
+    }
+    let get = |k: &str| -> Option<String> {
+        let o = Command::new("git")
+            .arg("config")
+            .arg("--file")
+            .arg(store.join("config"))
+            .args(["--get", k])
+            .output()
+            .ok()?;
+        o.status
+            .success()
+            .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    // Promisor remotes: `remote.<r>.promisor = true` (newer Git), or the
+    // older `extensions.partialclone = <r>`.
+    let mut remotes: Vec<String> = Vec::new();
+    if let Ok(o) = Command::new("git")
+        .arg("config")
+        .arg("--file")
+        .arg(store.join("config"))
+        .args(["--get-regexp", r"^remote\..*\.promisor$"])
+        .output()
+    {
+        for l in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some((k, v)) = l.split_once(' ') {
+                if v.trim() == "true" {
+                    if let Some(r) = k.strip_prefix("remote.").and_then(|k| k.strip_suffix(".promisor")) {
+                        remotes.push(r.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(r) = get("extensions.partialclone") {
+        git_cfg(gd, &["extensions.partialclone", &r])?;
+        remotes.push(r);
+    }
+    remotes.sort();
+    remotes.dedup();
+    if !remotes.is_empty() {
+        git_cfg(gd, &["core.repositoryformatversion", "1"])?;
+    }
+    for r in remotes {
+        git_cfg(gd, &[&format!("remote.{r}.promisor"), "true"])?;
+        for k in ["url", "partialclonefilter"] {
+            if let Some(v) = get(&format!("remote.{r}.{k}")) {
+                git_cfg(gd, &[&format!("remote.{r}.{k}"), &v])?;
+            }
+        }
     }
     Ok(())
 }
@@ -308,6 +374,7 @@ fn refresh_gitdir(
     // and disables fsmonitor there unless this is set; 2.43 ignores it.
     git_cfg(gd, &["fsmonitor.allowRemote", "true"])?;
     git_cfg(gd, &["rfs.checkout", "true"])?;
+    store_config(&objects_for(o, p)?, gd)?;
     if o.keep_index.contains(&p.path) && gd.join("index").exists() {
         s.kept_indexes += 1;
     } else {
