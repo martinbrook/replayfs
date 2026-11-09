@@ -1,6 +1,6 @@
 # M5: Git integration, design and validation
 
-Status (2026-11-09): **design proposed, not approved.** Nothing is built yet.
+Status (2026-11-09): **design approved (D14)**, X4 moved to M6. Building.
 Milestone tag: **M5**.
 
 Exit criteria (plan section 4): `git status` / `commit` / `rebase` behave
@@ -128,5 +128,4 @@ M6 work; this design does not touch REAPI.
   starting point for M6's "record at commit A, build after a week of `repo
   sync`" benchmark.
 
-M5 exit = X1 + X2 + X3 pass; X4 if martin wants the incremental build in M5
-rather than in M6.
+M5 exit = X1 + X2 + X3 pass (D14); X4 runs in M6.

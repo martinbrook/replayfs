@@ -67,6 +67,16 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d14"></a>
+
+## D14. M5: Git integration design G1-G7, validation X1-X3
+
+**Milestone:** M5. **Decided:** 2026-11-09 by martin.
+
+Approved [m5-design.md](m5-design.md) as proposed: a per-checkout repo client in the upper layer sharing one blobless object store per machine (G1/G2, contradicts plan 3.3: M5-C1), a Git index written by rfsd with the FUSE stat data (G3), an fsmonitor v2 hook fed from rfsd's change log with every write logged (G4), per-entry mtime generations with a fresh ctime on every import (G5), `rfsd sync` as fetch + incremental import + remount with a dirty project kept at its old revision (G6, M5-C3/C4), repo compatibility (G7). Sizes still come from a full mirror (M5-C2). M5 exit = X1 (cloud) + X2 + X3 (VM); the overnight incremental build X4 moves to M6 as the start of its realistic-incremental benchmark.
+
+**Replay-divergence risk:** design M1-M8; the main one is a stale hash-cache hit after a sync (inodes reassigned, mtimes kept), guarded by a new ctime for every node on every import and tested in X1 step 6.
+
 <a id="d13"></a>
 
 ## D13. M4 closed; remaining plain-build stalls go to M7
