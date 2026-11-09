@@ -1,0 +1,132 @@
+# M5: Git integration, design and validation
+
+Status (2026-11-09): **design proposed, not approved.** Nothing is built yet.
+Milestone tag: **M5**.
+
+Exit criteria (plan section 4): `git status` / `commit` / `rebase` behave
+normally in the virtual checkout; `repo sync` swaps the base without a
+re-download. Plan 3.3: blobless partial-clone `.git` per project, a Git index
+whose stat data matches the virtual inodes, a `core.fsmonitor` hook fed from
+the upper layer, base swap on sync with Git's unclean-worktree conflict rule.
+
+## 0. Where we start (M3/M4 as built)
+
+- Each project's `.git` in the base is an **absolute symlink** to the real
+  repo client's `.repo/projects/<path>.git`, and `.repo` is a symlink to the
+  client's `.repo` (D10, C4).
+- So Git inside the mount uses the real client's index. Its stat data
+  (dev, ino, mtime, ctime) is from the real checkout, so none of it matches
+  the FUSE inodes. Expected, not measured: the first `git status` in a
+  project reads and hashes every file through FUSE (fetching every blob into
+  the CAS) and then rewrites the *real client's* index with FUSE stat data,
+  which makes the next `git status` in the real checkout rehash too. Any
+  `git commit` / `checkout` inside the mount changes the real client's
+  refs and index. M5 has to stop this before anything else.
+- All base files share one mtime and ctime (the index's import time). A new
+  base today means a new index with a new time on every file, so Ninja would
+  treat the whole tree as changed after a sync.
+- `rfsd` logs every source-tree change to `<state>/changes.jsonl` (copy-up,
+  create, unlink, rename, setattr, open for write, ...). It does not log
+  later writes to a file that is already in the upper layer, or writes
+  through an fd opened before the last log line.
+- Base inode = index node + 1, so inode numbers are reassigned by every new
+  index.
+
+## 1. Proposal
+
+| # | Proposal | Detail |
+|---|---|---|
+| G1 | Per-checkout repo client in the upper layer | `rfsd checkout` (new) writes a real `.repo/` into the checkout's upper layer: `manifests/`, `manifests.git`, `manifest.xml`, `repo/` copied or linked from the source client; `.repo/project-objects/<name>.git` -> the shared object store (G2); `.repo/projects/<path>.git` is a **real per-checkout gitdir** (HEAD detached at the manifest revision, own refs, config, `index`, `objects` -> project-objects, the layout `repo` itself uses). The base gets `<project>/.git` as a relative symlink `../.repo/projects/<path>.git` (depth-adjusted), so `git` and `repo` find the same gitdir from inside the mount, the namespace and the host. Nothing in the source client is written. |
+| G2 | One shared object store per machine | Per project, a bare **blobless partial clone** (`--filter=blob:none`, promisor = the mirror) shared by all checkouts on the machine, like repo's `project-objects`. Blobs a Git command needs (diff, rebase, `cat-file`) are fetched on demand by Git; blobs a build reads come through rfsd's fetch path as today. On the VM the existing full client can stand in as the store (no fetch at all) for X2, and a blobless store is made for X3. |
+| G3 | Git index written by rfsd | For each project, rfsd writes `.repo/projects/<path>.git/index` (DIRC v2, entries sorted, SHA-1 trailer, no extensions in the first cut) straight from the base index: mode, OID, size as checked out, `ino` = FUSE inode, `mtime`/`ctime` = what rfsd reports, uid/gid = the checkout owner. The index file's own mtime is set at least 1 s after every entry's mtime so no entry is racily clean. Then `git status` matches every file by `lstat` and reads no content. Git on Linux does not compare `st_dev` by default (guess from git's `USE_STDEV` default; X1 checks it). |
+| G4 | fsmonitor v2 hook | `core.fsmonitor = <install-dir>/rfs-fsmonitor`, `core.untrackedCache = true` in each gitdir. Token = `<mount-id>:<log offset>`. The hook reads the change log from that offset, keeps the paths under its project (minus `.git`), prints them relative to the worktree, and returns the new token. Unknown mount id, rotated log or any doubt: print `/` (everything may have changed; Git then lstats everything, which is still correct). rfsd logs **every** write, not only the first: open for write, each release of a handle that was written, truncate, setattr, `mmap` write-back, link, rename both ends, and directory changes (as the parent dir path). Git's own writes to `.git` are not logged for fsmonitor. |
+| G5 | Per-entry mtime and ctime by generation | Node bytes 60..64 (reserved today) become a `gen u32`; the header gains a table `gen -> (mtime_ns, ctime_ns)`. A new import given the previous index (`--prev`) keeps a file's old generation if path, kind, mode, OID, size and conversion are all equal, so its mtime stays and Ninja skips it. Changed and new files get the new generation (mtime = import time, later than every output of the previous base). A directory keeps its old mtime only if its child name set is unchanged (E5: Soong's finder). **ctime always takes the new generation's time for every node** (see risk M1 below). Index magic -> `RFSIDX03`; rfsd keeps reading `RFSIDX02`. |
+| G6 | `rfsd sync`: base swap by remount | `rfsd sync --mnt M --manifest new.xml`: (1) fetch commits and trees into the shared store (`repo sync -n` or `git fetch --filter=blob:none`), no blobs; (2) incremental import against the old index (D9 listing cache + G5); (3) per project, decide: **swap** if HEAD is still detached at the old manifest revision, index == HEAD (no staged changes) and no upper-layer path in the project is changed between old and new revision; otherwise **keep** the old revision for that project and report it (the user resolves with `git rebase` / `repo rebase` in the mount, which writes the changed files into the upper layer like a normal checkout); (4) write the new index with kept projects at their old revision, new per-project Git indexes, update HEADs; (5) stop rfsd and mount the new index over the same upper and state. Shells inside the old mount namespace must re-enter (`rfsd shell`). No live swap in M5. |
+| G7 | `repo` compatibility | `repo status`, `repo start`, `repo upload` (upload not tested: no Gerrit here) run in the mount on G1's client. Plain `repo sync` inside the mount still works but takes the slow path (Git checks out every changed file into the upper layer and fetches its blob); `rfsd sync` is the fast path. |
+
+```sh
+# one-time per machine: shared blobless store from a mirror
+rfsd objects --mirror <mirror-url-or-dir> --store <objects-dir> --manifest m.xml
+# per checkout (G1/G3), after rfsd import
+rfsd checkout --index <index> --objects <objects-dir> --upper <upper> --top <src-client>
+# later: one week of upstream
+rfsd sync --mnt /rfs/mnt/aosp --manifest new.xml --prev <index> --index <new-index>
+```
+
+## 2. Contradictions with the plan
+
+- **M5-C1.** Plan 3.3 makes each project's `.git` its own blobless partial
+  clone. G1/G2 use one shared object store per machine and per-checkout
+  gitdirs that hold only refs, config and the index (repo's own layout).
+  Same bytes on the wire, less disk per checkout, and `repo` keeps working.
+- **M5-C2 (C3 follow-up).** A checkout built from a blobless clone alone
+  cannot know file sizes: `ls-tree -l` needs every blob. M5 still imports
+  from a full mirror (the repo client on the VM); the index, not the clone,
+  is what a new checkout needs. Proposal: treat the index as a published
+  artifact made once per manifest at a mirror, served by the M6 cache. Git
+  protocol v2 has an `object-info` command that returns sizes without
+  blobs; whether git 2.43 can use it from the client side and whether
+  googlesource serves it is unknown (not checked).
+- **M5-C3.** Plan 3.3 says sync swaps the index of the mounted base. G6
+  swaps by remount: builds and shells must stop for the swap. A live swap
+  needs inode invalidation for every changed path and stable inode numbers
+  across indexes; left for M7.
+- **M5-C4.** Plan 3.3 keeps upper files that the new base did not change and
+  calls the rest conflicts. G6 is coarser: one conflict keeps the whole
+  project at its old revision (as `repo sync` refuses to rebase a dirty
+  project), rather than mixing two revisions inside a project.
+
+Already flagged in decisions.md: plan 3.1's "Later (M5): map onto REAPI" is
+M6 work; this design does not touch REAPI.
+
+## 3. What could make a replayed output (or Git) differ
+
+| # | Risk | Guard |
+|---|---|---|
+| M1 | **Stale hash-cache hit after a sync.** The hash cache is keyed `(dev, ino, size, mtime_ns, ctime_ns)`. A new index reassigns inode numbers, and G5 keeps old mtimes, so a different file could get an old file's inode, size and mtime, and FUSE may reuse the device number: a stale BLAKE3, a wrong hit, a wrong output. | G5 gives every node the new generation's ctime on every import, so no entry from an older base can match. Checks of unchanged files then miss the cache once and are answered from the Git OID (xattr, 0 bytes read; M3 v4-oid). X1 step 6 checks the cache after a sync (swap two same-size files' content between revisions). |
+| M2 | Changed file keeps its old mtime after a sync: Ninja skips its actions, out/ is stale (a wrong incremental build, not a wrong replay). | Old generation kept only if path, kind, mode, OID, size and conversion all match (the OID decides); X1 step 6 diffs `ninja -n` dirty sets against a real checkout synced to the same revisions. |
+| M3 | Directory listing changes but its mtime does not (E5) | G5 rule on child name sets; X1. |
+| M4 | fsmonitor under-reports: `git status` says clean when it isn't, `git commit -a` leaves an edit out (Git correctness, data loss for the user) | Log every write (G4); on doubt answer `/`; X1 compares `git status --porcelain=v2` with fsmonitor on, off, and in a real clone after the same random edit script (writes through old fds, mmap, rename over, chmod, delete+recreate, edits during a running `git status`). |
+| M5 | Generated Git index wrong (OID, mode, size of converted CRLF files, symlinks, gitlinks) | X1: `git diff-index --cached HEAD` empty, `git status` clean with fsmonitor **off**, `git ls-files -s` equal to a real clone; X2 on all 1,011 AOSP 16 projects incl. the 617 converted files. |
+| M6 | Build actions that read `.git` (version strings, `git describe`, `git rev-parse` in genrules) now see per-checkout gitdirs whose index changes on every `git status`. A changed read is a miss, not a wrong hit. If such an action runs `git status`, Git may rewrite the index: a source-tree write by the build. | Count `.git` reads in V4 records before X2; X4 checks `changes.jsonl` for writes by build processes. Guess: few actions. |
+| M7 | A kept project (G6 conflict) is served at its old revision while the manifest says new: the build sees a mixed tree. | Same as `repo sync` on a dirty project. `rfsd sync` prints kept projects and writes them to `<state>/sync.json`; `repo status` shows them behind. Records key on content, so replay stays correct for the tree actually served. |
+| M8 | Swap while something still has the old mount open | `rfsd sync` refuses while the mount has open files or shells inside it, unless `--force`. |
+
+## 4. Validation
+
+- **X1 (cloud):** `sudo tests/m5/x1-test.sh` on a synthetic 3-project repo
+  client (CRLF file, symlink, executable, copyfile, linkfile, nested
+  project). Steps: (1) `rfsd checkout`; nothing under the source client
+  changes (checksum before/after); (2) `git status` clean with fsmonitor on
+  and off, and reads 0 blob bytes (rfsd fetch counter); (3) the random edit
+  script vs a real clone (M4); (4) `git add`, `commit`, `commit --amend`,
+  `stash`, `checkout -b`, `rebase` with and without a conflict, `cherry-pick`,
+  `reset --hard` give the same trees, logs and worktrees as in a real clone;
+  (5) `repo status`, `repo start`; (6) `rfsd sync` to a second manifest:
+  bytes fetched (blobs 0), unchanged files keep mtime, changed files new
+  mtime, every ctime new, hash-cache check (M1), a dirty project is kept,
+  `git status` clean after the swap; M0 exit test still replays. Also M3 V1
+  and M4 W1 must still pass.
+- **X2 (VM, ~1 h):** AOSP 16 checkout via G1/G3, shared store = the existing
+  client: time and disk of `rfsd checkout` for 1,011 projects (target with
+  import: the M3 < 2 min checkout); `git status` in `frameworks/base` and
+  `repo status` for the whole tree, cold and warm, fsmonitor on and off, vs
+  the real checkout; 0 blob bytes read; generated indexes equal to the real
+  client's (`git ls-files -s`). Proposed targets (guesses, to be agreed):
+  warm `git status` in `frameworks/base` < 1 s with fsmonitor, warm `repo
+  status` no slower than on the real checkout.
+- **X3 (VM, ~1-2 h + network):** blobless shared store from googlesource
+  for the AOSP 16 manifest (time, bytes), then `rfsd sync` from the current
+  revision to a later one (about a week of `android16` branch, revisions to
+  be picked): bytes fetched, files changed, sync wall time, kept projects,
+  blob bytes fetched before the next build (expected 0).
+- **X4 (VM, overnight, optional):** after X3's sync, an incremental `m droid`
+  on FUSE with the M4 store and `RFS_LAZY=1`: build succeeds, Ninja reruns
+  only edges downstream of changed sources (dirty set equals a real checkout
+  synced to the same revision, `ninja -n -d explain`), 0 source-tree writes
+  by build processes, `git status` clean afterwards. This is also the
+  starting point for M6's "record at commit A, build after a week of `repo
+  sync`" benchmark.
+
+M5 exit = X1 + X2 + X3 pass; X4 if martin wants the incremental build in M5
+rather than in M6.
