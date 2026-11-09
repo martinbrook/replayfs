@@ -25,8 +25,9 @@ U=${SUDO_USER:?run with sudo from the user who owns TOP}
 UHOME=$(getent passwd "$U" | cut -d: -f6)
 PATH=$UHOME/.cargo/bin:$UHOME/bin:$PATH
 asuser() { sudo -u "$U" -H env PATH="$PATH" "$@"; }
-(cd "$ROOT" && asuser cargo build --release -q -p rfsd)
+[ "${SKIP_BUILD:-0}" = 1 ] || (cd "$ROOT" && asuser cargo build --release -q -p rfsd)
 mkdir -p "$WORK"
+chown "$U": "$WORK"   # import and repo manifest run as the user
 OUT=$WORK/x2-summary.txt
 : > "$OUT"
 say() { echo "$*" | tee -a "$OUT"; }
@@ -47,7 +48,7 @@ if [ "${REUSE:-0}" != 1 ]; then
   [ -n "${MANIFEST:-}" ] || (cd "$TOP" && asuser repo manifest -r -o "$M")
   S=$(date +%s.%N)
   asuser "$RFSD" import --top "$TOP" --manifest "$M" --index "$WORK/index" --store "$STORE" -j 8 --virtual-repo \
-    2>"$WORK/import.log" | tee -a "$OUT"
+    2>"$WORK/import.log" | tee -a "$OUT" || { tail -20 "$WORK/import.log" >&2; exit 1; }
   S2=$(date +%s.%N)
   "$RFSD" checkout --index "$WORK/index" --upper "$WORK/upper" --top "$TOP" | tee -a "$OUT"
   S3=$(date +%s.%N)
@@ -80,6 +81,11 @@ say "git status $PROJ, mount, fsmonitor, warm: $(t /dev/null st "$MNT/$PROJ") s"
 say "git status $PROJ, mount, no fsmonitor, warm: $(t "$WORK/st.mnt3" st "$MNT/$PROJ" -c core.fsmonitor=false) s"
 say "git status $PROJ, real client, warm: $(t "$WORK/st.top" st "$TOP/$PROJ") s ($(wc -l < "$WORK/st.top") lines)"
 say "git status $PROJ, real client, warm: $(t /dev/null st "$TOP/$PROJ") s"
+TR=$(asuser env GIT_TRACE_FSMONITOR=1 git -C "$MNT/$PROJ" status 2>&1 >/dev/null || true)
+echo "$TR" > "$WORK/fsmonitor-trace.txt"
+if grep -q 'fsmonitor process.*returned success' <<<"$TR"; then say "fsmonitor hook used by git status"
+else say "fsmonitor hook NOT used (see $WORK/fsmonitor-trace.txt)"; fi
+grep -q 'incompatible with fsmonitor' <<<"$TR" && say "git warns: $(grep -m1 'incompatible with fsmonitor' <<<"$TR")" || true
 cmp -s "$WORK/st.mnt2" "$WORK/st.mnt3" && say "status with and without fsmonitor: same" || say "status with and without fsmonitor: DIFFERENT"
 cmp -s "$WORK/st.mnt2" "$WORK/st.top" && say "status vs real client: same" || say "status vs real client: different (local edits in the client?)"
 if command -v repo >/dev/null; then
