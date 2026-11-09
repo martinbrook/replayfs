@@ -1,4 +1,4 @@
-//! `rfsd import | mount | shell` (M3). See docs/m3-design.md.
+//! `rfsd import | mount | shell` (M3, M4). See docs/m3-design.md, docs/m4-design.md.
 
 use std::path::PathBuf;
 
@@ -9,7 +9,11 @@ const USAGE: &str = "usage:
   rfsd import --top <repo client> --manifest <resolved manifest.xml> --index <file> --store <dir> [-j N] [--no-cache]
   rfsd mount  --index <file> --store <dir> --upper <dir> --mnt <dir> [--state <dir>]
               [--uid N --gid N] [--strict-ro] [--no-passthrough] [--threads N]
-  rfsd shell  --mnt <dir> --out <dir> [--src /rfs/src] [--cwd rel] -- cmd args...";
+              [--out-store <dir>]   (M4: store whose CAS holds lazy outputs' blobs)
+              [--log-out]           (also log changes under out/ to changes.jsonl)
+              [--no-file-attr-cache] (upper file attrs with TTL 0, as M3)
+              [--backing-cache N] (passthrough backings kept open, default 4096)
+  rfsd shell  --mnt <dir> [--out <dir>] [--src /rfs/src] [--cwd rel] -- cmd args...";
 
 struct Args(Vec<String>);
 
@@ -124,8 +128,12 @@ fn main() -> Result<()> {
                 .transpose()?
                 .or(env_u32("SUDO_GID"))
                 .unwrap_or(0);
+            let out_store = a.opt("--out-store").map(PathBuf::from);
             let strict_ro = a.flag("--strict-ro");
+            let log_out = a.flag("--log-out");
+            let no_file_attr_cache = a.flag("--no-file-attr-cache");
             let no_passthrough = a.flag("--no-passthrough");
+            let backing_cache = a.opt("--backing-cache").map(|v| v.parse()).transpose()?.unwrap_or(4096);
             let threads = a.opt("--threads").map(|v| v.parse()).transpose()?.unwrap_or(32);
             a.done()?;
             std::fs::create_dir_all(&state)?;
@@ -147,6 +155,10 @@ fn main() -> Result<()> {
                     gid,
                     strict_ro,
                     no_passthrough,
+                    log_out,
+                    no_file_attr_cache,
+                    backing_cache,
+                    out_cas: out_store.map(|s| rfs_store::cas::Cas::new(s.join("cas"))),
                 },
             )?;
             let mut cfg = fuser::Config::default();
@@ -161,7 +173,10 @@ fn main() -> Result<()> {
             cfg.n_threads = Some(threads);
             cfg.clone_fd = true;
             eprintln!("rfsd: serving {} at {}", index.display(), mnt.display());
-            fuser::mount(fsys, &mnt, &cfg)?;
+            let slot = fsys.notifier_slot();
+            let session = fuser::Session::new(fsys, &mnt, &cfg)?;
+            let _ = slot.set(session.notifier());
+            session.run()?;
             let s = rfsd::blobs::stats();
             eprintln!(
                 "rfsd: unmounted; fetched {} blobs ({} bytes), {} hashed only",
@@ -171,7 +186,7 @@ fn main() -> Result<()> {
         "shell" => {
             let o = shell::Options {
                 mnt: PathBuf::from(a.req("--mnt")?),
-                out: PathBuf::from(a.req("--out")?),
+                out: a.opt("--out").map(PathBuf::from),
                 src: PathBuf::from(a.opt("--src").unwrap_or_else(|| "/rfs/src".into())),
                 cwd: PathBuf::from(a.opt("--cwd").unwrap_or_default()),
                 uid: a

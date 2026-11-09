@@ -20,10 +20,17 @@
 //!   pid and command name of the caller; `strict_ro` refuses them with EROFS.
 //!   That log is the read-only source check of the design (decision 3).
 //!
+//! M4 lazy outputs: a regular upper file with xattr `trusted.rfs.blob`
+//! (the BLAKE3 of a CAS blob) is *lazy*: it is a sparse placeholder of the
+//! blob's size, opens for read are served from the blob, `user.rfs.blake3`
+//! answers the digest, and any open for write (or truncate) turns it into a
+//! real file first. rfs-exec makes one by `mknod` + `setxattr(user.rfs.link)`
+//! + `rename` through the mount (docs/m4-design.md L2-L5).
+//!
 //! Directory renames of base directories return EXDEV (as overlayfs without
 //! redirect_dir); tools fall back to copy + delete.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Write};
@@ -45,6 +52,12 @@ use crate::blobs::Blobs;
 use crate::index::{Index, Kind};
 
 pub const XATTR_HASH: &str = "user.rfs.blake3";
+/// Set by rfs-exec on an empty upper file to make it a lazy copy of a blob.
+pub const XATTR_LINK: &str = "user.rfs.link";
+/// Stored on a lazy placeholder in the upper dir (needs root to set/read).
+const XATTR_BLOB: &std::ffi::CStr = c"trusted.rfs.blob";
+/// Scratch directory in the upper root for realizing lazy files; hidden.
+const WORK: &str = ".rfs-work";
 const BASE_TTL: Duration = Duration::from_secs(86400);
 const ZERO: Duration = Duration::ZERO;
 
@@ -62,6 +75,18 @@ pub struct Config {
     /// Serve reads and writes through the daemon even if the kernel
     /// supports passthrough (tests; kernels before 6.9 do this anyway).
     pub no_passthrough: bool,
+    /// M4: CAS of the action store whose blobs lazy outputs point at
+    /// (rfsd's own CAS is searched too; both are content-addressed).
+    pub out_cas: Option<rfs_store::cas::Cas>,
+    /// Also log changes under `out/` to the change log (off by default).
+    pub log_out: bool,
+    /// Serve upper files with attr TTL 0, as M3 did (M4 caches them with
+    /// explicit invalidation, design F3).
+    pub no_file_attr_cache: bool,
+    /// Passthrough backings kept registered after their last close (M4 W4:
+    /// open + release of out/ files cost ~320 us; a hit skips the file open
+    /// and both backing ioctls). 0 = drop each backing at last close.
+    pub backing_cache: usize,
 }
 
 #[derive(Clone)]
@@ -80,11 +105,36 @@ struct Dyn {
 }
 
 struct Open {
-    file: File,
-    /// A CAS blob of a base file (read-only).
+    ino: u64,
+    /// Opened with write access: counted in `writers`.
+    writer: bool,
+    /// Shared so that I/O on it (fsync, daemon reads) runs outside the
+    /// `files` lock.
+    file: Arc<File>,
+    /// A CAS blob (base file or lazy output, read-only).
     base: bool,
-    _backing: Option<Arc<BackingId>>,
+    _backing: Option<Arc<Backing>>,
 }
+
+/// What a passthrough backing reads: a CAS blob (immutable) or one upper
+/// file (dev, ino; the cached fd keeps the inode number from being reused).
+#[derive(Clone, PartialEq, Eq)]
+enum Ident {
+    Blob(PathBuf),
+    Upper(u64, u64),
+}
+
+struct Backing {
+    id: BackingId,
+    file: Arc<File>,
+    ident: Ident,
+}
+
+const INO_SHARDS: usize = 64;
+
+/// How `open` serves a file: own fd (write open), path the backing reads,
+/// blob?, FOPEN_KEEP_CACHE?, the upper file's identity from the lookup.
+type OpenPlan = (Option<File>, PathBuf, bool, bool, Option<Ident>);
 
 struct DirEnt {
     ino: u64,
@@ -104,7 +154,94 @@ pub struct RfsFs {
     changes: Mutex<File>,
     passthrough: AtomicBool,
     warned: AtomicBool,
-    backings: Mutex<HashMap<u64, (bool, Weak<BackingId>)>>,
+    backings: Mutex<HashMap<u64, Weak<Backing>>>,
+    /// The last `backing_cache` backings created, kept alive.
+    recent: Mutex<VecDeque<Arc<Backing>>>,
+    /// Serialize backing creation per inode: two different backings for
+    /// one inode make the second open fail (EIO).
+    ino_locks: [Mutex<()>; INO_SHARDS],
+    stats: Arc<OpStats>,
+    unlogged: AtomicU64,
+    /// Open writable handles per inode (F3: their attrs are not cached).
+    writers: Mutex<HashMap<u64, u32>>,
+    notifier: Arc<std::sync::OnceLock<fuser::Notifier>>,
+}
+
+impl Drop for RfsFs {
+    /// Final counters at unmount.
+    fn drop(&mut self) {
+        if let Some(dir) = self.cfg.changes.parent() {
+            let mut j = self.stats.json();
+            j["unlogged_out_changes"] = self.unlogged.load(Ordering::Relaxed).into();
+            let _ = fs::write(dir.join("ops.json"), j.to_string());
+        }
+    }
+}
+
+/// Per-request counters (M4 W2 profile): count, total and max latency in
+/// µs per FUSE op, written to `<state>/ops.json` every 10 s.
+const OPS: [&str; 27] = [
+    "lookup",
+    "getattr",
+    "setattr",
+    "readlink",
+    "mknod",
+    "mkdir",
+    "unlink",
+    "rmdir",
+    "symlink",
+    "rename",
+    "link",
+    "open",
+    "read",
+    "write",
+    "flush",
+    "release",
+    "fsync",
+    "opendir",
+    "readdir",
+    "readdirplus",
+    "releasedir",
+    "statfs",
+    "setxattr",
+    "getxattr",
+    "listxattr",
+    "removexattr",
+    "create",
+];
+
+pub struct OpStats([[AtomicU64; 3]; OPS.len()]);
+
+impl OpStats {
+    fn new() -> OpStats {
+        OpStats(std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))))
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let mut m = serde_json::Map::new();
+        for (i, name) in OPS.iter().enumerate() {
+            let [n, t, mx] = &self.0[i];
+            let n = n.load(Ordering::Relaxed);
+            if n > 0 {
+                m.insert(
+                    name.to_string(),
+                    serde_json::json!({"n": n, "us": t.load(Ordering::Relaxed), "max_us": mx.load(Ordering::Relaxed)}),
+                );
+            }
+        }
+        serde_json::Value::Object(m)
+    }
+}
+
+pub struct OpGuard<'a>(&'a [AtomicU64; 3], std::time::Instant);
+
+impl Drop for OpGuard<'_> {
+    fn drop(&mut self) {
+        let us = self.1.elapsed().as_micros() as u64;
+        self.0[0].fetch_add(1, Ordering::Relaxed);
+        self.0[1].fetch_add(us, Ordering::Relaxed);
+        self.0[2].fetch_max(us, Ordering::Relaxed);
+    }
 }
 
 fn err(e: io::Error) -> Errno {
@@ -127,6 +264,17 @@ fn sys_open(p: &Path, flags: i32, mode: u32) -> io::Result<File> {
 
 fn lchown(p: &Path, uid: u32, gid: u32) -> io::Result<()> {
     std::os::unix::fs::lchown(p, Some(uid), Some(gid))
+}
+
+/// Clear suid/sgid after a content change (FUSE_HANDLE_KILLPRIV_V2: the
+/// kernel leaves it to the daemon, and rfsd's own writes run as root, which
+/// the kernel would not strip for).
+fn strip_suid(p: &Path) -> io::Result<()> {
+    let m = fs::symlink_metadata(p)?;
+    if m.is_file() && m.mode() & (libc::S_ISUID | libc::S_ISGID) != 0 {
+        fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m.mode() & 0o1777))?;
+    }
+    Ok(())
 }
 
 fn touch_dir(p: &Path) {
@@ -163,6 +311,40 @@ fn comm(pid: u32) -> String {
     fs::read_to_string(format!("/proc/{pid}/comm"))
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
+}
+
+/// The blob a lazy placeholder points at, if `up` is one.
+fn lazy_blob(up: &Path) -> Option<rfs_store::Digest> {
+    let c = cstr(up).ok()?;
+    let mut v = [0u8; 32];
+    let n = unsafe { libc::lgetxattr(c.as_ptr(), XATTR_BLOB.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+    (n == 32).then_some(rfs_store::Digest(v))
+}
+
+/// `lazy_blob` for an upper entry already stat'ed: only non-empty regular
+/// files can be lazy (an empty one with the xattr is an unfinished link).
+fn lazy_of(up: &Path, m: &Metadata) -> Option<rfs_store::Digest> {
+    // Not keyed on st_blocks: an xattr stored outside the inode (ext4)
+    // gives a placeholder blocks too.
+    (m.is_file() && m.size() > 0).then(|| lazy_blob(up)).flatten()
+}
+
+fn copy_times(from: &Metadata, to: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let t = [
+        libc::timespec {
+            tv_sec: from.atime() as libc::time_t,
+            tv_nsec: from.atime_nsec() as libc::c_long,
+        },
+        libc::timespec {
+            tv_sec: from.mtime() as libc::time_t,
+            tv_nsec: from.mtime_nsec() as libc::c_long,
+        },
+    ];
+    if unsafe { libc::futimens(to.as_raw_fd(), t.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl RfsFs {
@@ -202,9 +384,15 @@ impl RfsFs {
         }
         // Which upper directories exist (so lookups in untouched base
         // directories skip the upper lstat).
+        let work = cfg.upper.join(WORK);
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir(&work)?;
         let mut stack = vec![PathBuf::new()];
         while let Some(rel) = stack.pop() {
             for e in fs::read_dir(cfg.upper.join(&rel))?.flatten() {
+                if rel.as_os_str().is_empty() && e.file_name() == WORK {
+                    continue;
+                }
                 if e.file_type()?.is_dir() {
                     stack.push(rel.join(e.file_name()));
                 }
@@ -212,6 +400,17 @@ impl RfsFs {
             d.upper_dirs.insert(rel);
         }
         let open_log = |p: &Path| fs::OpenOptions::new().create(true).append(true).open(p);
+        let stats = Arc::new(OpStats::new());
+        if let Some(dir) = cfg.changes.parent().map(Path::to_path_buf) {
+            let w = Arc::downgrade(&stats);
+            std::thread::spawn(move || {
+                while let Some(s) = w.upgrade() {
+                    let _ = fs::write(dir.join("ops.json"), s.json().to_string());
+                    drop(s);
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+            });
+        }
         Ok(RfsFs {
             journal: Mutex::new(open_log(&cfg.journal)?),
             changes: Mutex::new(open_log(&cfg.changes)?),
@@ -225,6 +424,12 @@ impl RfsFs {
             passthrough: AtomicBool::new(false),
             warned: AtomicBool::new(false),
             backings: Mutex::new(HashMap::new()),
+            recent: Mutex::new(VecDeque::new()),
+            ino_locks: std::array::from_fn(|_| Mutex::new(())),
+            stats,
+            unlogged: AtomicU64::new(0),
+            writers: Mutex::new(HashMap::new()),
+            notifier: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -267,6 +472,9 @@ impl RfsFs {
 
     /// Resolve `parent/name` in the merged view.
     fn resolve(&self, parent: u64, name: &OsStr) -> Result<Option<(u64, Src)>, Errno> {
+        if parent == 1 && name == WORK {
+            return Ok(None);
+        }
         let (found, base) = {
             let d = self.d.read().unwrap();
             let ppath = self.path_of(&d, parent).ok_or(Errno::ENOENT)?;
@@ -377,7 +585,14 @@ impl RfsFs {
         FileAttr {
             ino: INodeNo(ino),
             size: m.size(),
-            blocks: m.blocks(),
+            // A lazy placeholder has no blocks; report them as if the data
+            // were there, so tools that guess sparseness from st_blocks
+            // (tar, cp) read it (design F4).
+            blocks: if m.is_file() && m.blocks() == 0 {
+                m.size().div_ceil(512)
+            } else {
+                m.blocks()
+            },
             atime: ts(m.atime(), m.atime_nsec()),
             mtime: ts(m.mtime(), m.mtime_nsec()),
             ctime: ts(m.ctime(), m.ctime_nsec()),
@@ -404,7 +619,19 @@ impl RfsFs {
             // mount, after which the kernel drops them itself (E3). Upper
             // files stay uncached: passthrough writes change them.
             Src::Upper(m) if m.is_dir() => (Self::upper_attr(ino, m), BASE_TTL),
-            Src::Upper(m) => (Self::upper_attr(ino, m), ZERO),
+            // Upper files (M4 design F3): cached like the base, except
+            // while a writable handle is open (a write through a shared
+            // mmap changes mtime without telling the kernel; release
+            // invalidates) and with hard links (rfsd gives each name its own
+            // inode number, so a change through one name would leave the
+            // other's cached attrs stale). Changes made through the mount
+            // update or drop the kernel's copy; changes rfsd makes itself
+            // (lazy link, realize) are followed by an invalidation.
+            Src::Upper(m) => {
+                let cache =
+                    !self.cfg.no_file_attr_cache && m.nlink() == 1 && !self.writers.lock().unwrap().contains_key(&ino);
+                (Self::upper_attr(ino, m), if cache { BASE_TTL } else { ZERO })
+            }
         }
     }
 
@@ -422,7 +649,35 @@ impl RfsFs {
         let _ = j.sync_data();
     }
 
+    /// Where main() puts the session's notifier once mounted.
+    pub fn notifier_slot(&self) -> Arc<std::sync::OnceLock<fuser::Notifier>> {
+        self.notifier.clone()
+    }
+
+    /// Drop the kernel's cached attributes of `ino` (offset -1: attrs only,
+    /// no page cache), after a change the kernel did not see.
+    fn inval(&self, ino: u64) {
+        if let Some(n) = self.notifier.get() {
+            let _ = n.inval_inode(INodeNo(ino), -1, 0);
+        }
+    }
+
+    fn add_writer(&self, ino: u64) {
+        *self.writers.lock().unwrap().entry(ino).or_insert(0) += 1;
+    }
+
+    fn op(&self, i: usize) -> OpGuard<'_> {
+        OpGuard(&self.stats.0[i], std::time::Instant::now())
+    }
+
     fn log_change(&self, req: &Request, op: &str, p: &Path) {
+        // out/ is the build's own output (M4: it lives in rfsd now); the
+        // change log is for source-tree writes (M3 decision 3). Counted only,
+        // unless --log-out.
+        if !self.cfg.log_out && p.starts_with("out") {
+            self.unlogged.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let line = serde_json::json!({
             "t": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
             "op": op,
@@ -505,6 +760,106 @@ impl RfsFs {
         Ok(())
     }
 
+    /// Path of CAS blob `d` (the output store first, then rfsd's own).
+    fn blob_path(&self, d: &rfs_store::Digest) -> Option<PathBuf> {
+        self.cfg
+            .out_cas
+            .iter()
+            .chain(std::iter::once(self.blobs.cas()))
+            .map(|c| c.path(d))
+            .find(|p| p.exists())
+    }
+
+    /// Turn the lazy upper file `up` into a real one with the blob's bytes
+    /// (or empty, `trunc`), before anything can write to it (design L5,
+    /// F2). Keeps mode, owner and times. A file with one link is rebuilt
+    /// in the work dir and renamed over the placeholder, so a crash leaves
+    /// either the placeholder or the real file; with hard links it is
+    /// filled in place to keep them shared.
+    fn realize(&self, up: &Path, trunc: bool) -> io::Result<()> {
+        let Some(d) = lazy_blob(up) else { return Ok(()) };
+        let m = fs::symlink_metadata(up)?;
+        // An empty file with the xattr is a link interrupted before its size
+        // was set: its content is empty.
+        let blob = if trunc || m.size() == 0 {
+            None
+        } else {
+            Some(File::open(
+                self.blob_path(&d)
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?,
+            )?)
+        };
+        let fill = |f: &File| -> io::Result<()> {
+            f.set_len(0)?;
+            if let Some(mut b) = blob.as_ref() {
+                io::copy(&mut b, &mut &*f)?;
+            }
+            copy_times(&m, f)
+        };
+        if m.nlink() == 1 {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let tmp = self
+                .cfg
+                .upper
+                .join(WORK)
+                .join(SEQ.fetch_add(1, Ordering::Relaxed).to_string());
+            let f = sys_open(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, m.mode() & 0o7777)?;
+            let r = fill(&f)
+                .and_then(|()| {
+                    fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(m.mode() & 0o7777))
+                })
+                .and_then(|()| lchown(&tmp, m.uid(), m.gid()))
+                .and_then(|()| fs::rename(&tmp, up));
+            if r.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            r
+        } else {
+            let f = sys_open(up, libc::O_WRONLY, 0)?;
+            fill(&f)?;
+            let c = cstr(up)?;
+            if unsafe { libc::lremovexattr(c.as_ptr(), XATTR_BLOB.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    /// `setxattr(user.rfs.link, digest)` on an empty upper file: make it a
+    /// lazy copy of that blob (design L3).
+    fn link_blob(&self, req: &Request, ino: u64, v: &[u8]) -> Result<(), Errno> {
+        let (path, src) = self.lookup_ino(ino)?;
+        let Src::Upper(m) = src else { return Err(Errno::EPERM) };
+        let d: [u8; 32] = v.try_into().map_err(|_| Errno::EINVAL)?;
+        if !m.is_file() || m.size() != 0 || (req.uid() != 0 && req.uid() != m.uid()) {
+            return Err(Errno::EPERM);
+        }
+        // An open fd could still write to the placeholder behind rfsd's
+        // back (passthrough) and make it differ from the blob (design F2).
+        if self.files.lock().unwrap().values().any(|o| o.ino == ino) {
+            return Err(Errno::EBUSY);
+        }
+        let d = rfs_store::Digest(d);
+        let blob = self.blob_path(&d).ok_or(Errno::ENOENT)?;
+        let size = fs::metadata(&blob).map_err(err)?.len();
+        self.check_writable(req, "link_blob", &path)?;
+        if size == 0 {
+            return Ok(());
+        }
+        let up = self.cfg.upper.join(&path);
+        let c = cstr(&up).map_err(err)?;
+        if unsafe { libc::lsetxattr(c.as_ptr(), XATTR_BLOB.as_ptr(), d.0.as_ptr().cast(), 32, 0) } != 0 {
+            return Err(err(io::Error::last_os_error()));
+        }
+        // Size last: a crash in between leaves an empty file (a temporary
+        // name of rfs-exec) with a stale xattr, which realize/link handle.
+        sys_open(&up, libc::O_WRONLY, 0)
+            .and_then(|f| f.set_len(size))
+            .map_err(err)?;
+        self.inval(ino);
+        Ok(())
+    }
+
     /// CAS digest of base file `i`'s checked-out content: the Git blob, or
     /// for files converted by `.gitattributes` the bytes import stored.
     fn content(&self, i: u32) -> io::Result<rfs_store::Digest> {
@@ -539,29 +894,37 @@ impl RfsFs {
     fn backing(
         &self,
         ino: u64,
-        base: bool,
-        path: &Path,
+        ident: Ident,
+        open_file: impl FnOnce() -> io::Result<File>,
         reply_backing: impl FnOnce(&File) -> io::Result<BackingId>,
-    ) -> Option<Arc<BackingId>> {
+    ) -> Option<Arc<Backing>> {
         if !self.passthrough.load(Ordering::Relaxed) {
             return None;
         }
-        let mut cache = self.backings.lock().unwrap();
-        if let Some((b, w)) = cache.get(&ino) {
-            if let (true, Some(id)) = (*b == base, w.upgrade()) {
-                return Some(id);
+        let _shard = self.ino_locks[ino as usize % INO_SHARDS].lock().unwrap();
+        if let Some(b) = self.backings.lock().unwrap().get(&ino).and_then(Weak::upgrade) {
+            if b.ident == ident {
+                return Some(b);
             }
         }
-        let file = if base {
-            File::open(path)
-        } else {
-            sys_open(path, libc::O_RDWR, 0).or_else(|_| sys_open(path, libc::O_RDONLY, 0))
-        };
-        match file.and_then(|f| reply_backing(&f)) {
-            Ok(id) => {
-                let id = Arc::new(id);
-                cache.insert(ino, (base, Arc::downgrade(&id)));
-                Some(id)
+        // Open and register outside the map lock (an HDD open can take
+        // seconds); the shard lock keeps this inode's backing unique.
+        match open_file().and_then(|f| reply_backing(&f).map(|id| (id, f))) {
+            Ok((id, f)) => {
+                let b = Arc::new(Backing {
+                    id,
+                    file: Arc::new(f),
+                    ident,
+                });
+                self.backings.lock().unwrap().insert(ino, Arc::downgrade(&b));
+                if self.cfg.backing_cache > 0 {
+                    let mut r = self.recent.lock().unwrap();
+                    r.push_back(b.clone());
+                    while r.len() > self.cfg.backing_cache {
+                        r.pop_front();
+                    }
+                }
+                Some(b)
             }
             Err(e) => {
                 if !self.warned.swap(true, Ordering::Relaxed) {
@@ -599,6 +962,9 @@ impl RfsFs {
         }
         if upper_dir {
             for e in fs::read_dir(self.cfg.upper.join(&path)).map_err(err)?.flatten() {
+                if ino == 1 && e.file_name() == WORK {
+                    continue;
+                }
                 let m = e.metadata().map_err(err)?;
                 names.entry(e.file_name()).or_insert((None, None)).1 = Some(m);
             }
@@ -682,12 +1048,14 @@ impl RfsFs {
                 fs::remove_file(&up).map_err(err)?;
             }
         }
+        let ppath = cpath.parent().unwrap_or(Path::new("")).to_owned();
         if self.base_exists(parent, name) {
             self.whiteout(&cpath);
+            // Only a whiteout leaves the upper directory untouched; removing
+            // an upper entry already moved its mtime (E5).
+            self.ensure_upper_dir(&ppath).map_err(err)?;
+            touch_dir(&self.cfg.upper.join(&ppath));
         }
-        let ppath = cpath.parent().unwrap_or(Path::new("")).to_owned();
-        self.ensure_upper_dir(&ppath).map_err(err)?;
-        touch_dir(&self.cfg.upper.join(&ppath));
         self.forget_name(parent, name);
         Ok(())
     }
@@ -753,6 +1121,10 @@ impl Filesystem for RfsFs {
             InitFlags::FUSE_CACHE_SYMLINKS,
             InitFlags::FUSE_PARALLEL_DIROPS,
             InitFlags::FUSE_ATOMIC_O_TRUNC,
+            // The kernel then skips its getxattr(security.capability) round
+            // trip on every truncate/write and leaves clearing suid/sgid to
+            // rfsd (open with O_TRUNC, setattr size: strip_suid).
+            InitFlags::FUSE_HANDLE_KILLPRIV_V2,
         ] {
             let _ = config.add_capabilities(f);
         }
@@ -761,6 +1133,7 @@ impl Filesystem for RfsFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let _op = self.op(0);
         match self.resolve(parent.0, name) {
             Ok(Some((ino, src))) => self.reply_entry(reply, ino, &src),
             // Negative entry, cached like base entries: any create of this
@@ -775,10 +1148,12 @@ impl Filesystem for RfsFs {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        let _op = self.op(1);
         if let Some(fh) = fh {
-            if let Some(o) = self.files.lock().unwrap().get(&fh.0) {
+            let open = self.files.lock().unwrap().get(&fh.0).map(|o| (o.base, o.file.clone()));
+            if let Some((base, file)) = open {
                 // Open upper files: the fd is the truth (also after unlink).
-                if let (false, Ok(m)) = (o.base, o.file.metadata()) {
+                if let (false, Ok(m)) = (base, file.metadata()) {
                     let (a, _) = self.attr(ino.0, &Src::Upper(m));
                     return reply.attr(&ZERO, &a);
                 }
@@ -811,6 +1186,7 @@ impl Filesystem for RfsFs {
         _flags: Option<fuser::BsdFileFlags>,
         reply: ReplyAttr,
     ) {
+        let _op = self.op(2);
         let r = (|| -> Result<(FileAttr, Duration), Errno> {
             let (path, src) = self.lookup_ino(ino.0)?;
             if mode.is_none() && uid.is_none() && gid.is_none() && size.is_none() && atime.is_none() && mtime.is_none()
@@ -829,12 +1205,19 @@ impl Filesystem for RfsFs {
                 std::os::unix::fs::lchown(&up, uid, gid).map_err(err)?;
             }
             if let Some(sz) = size {
-                let via_fh = fh.and_then(|fh| self.files.lock().unwrap().get(&fh.0).map(|o| o.file.set_len(sz)));
+                if let Src::Upper(_) = src {
+                    self.realize(&up, sz == 0).map_err(err)?;
+                }
+                let fh_file = fh.and_then(|fh| self.files.lock().unwrap().get(&fh.0).map(|o| o.file.clone()));
+                let via_fh = fh_file.map(|f| f.set_len(sz));
                 match via_fh {
                     Some(r) => r.map_err(err)?,
                     None => sys_open(&up, libc::O_WRONLY, 0)
                         .and_then(|f| f.set_len(sz))
                         .map_err(err)?,
+                }
+                if mode.is_none() {
+                    strip_suid(&up).map_err(err)?;
                 }
             }
             if atime.is_some() || mtime.is_some() {
@@ -854,6 +1237,7 @@ impl Filesystem for RfsFs {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        let _op = self.op(3);
         match self.lookup_ino(ino.0) {
             Ok((_, Src::Base(i))) if self.idx.node(i).kind() == Kind::Symlink => {
                 reply.data(self.idx.link(i).as_bytes())
@@ -867,11 +1251,47 @@ impl Filesystem for RfsFs {
         }
     }
 
-    fn mknod(&self, _req: &Request, _p: INodeNo, _n: &OsStr, _m: u32, _u: u32, _r: u32, reply: ReplyEntry) {
-        reply.error(Errno::EPERM);
+    /// Regular files, FIFOs and sockets (Soong's `out/.ninja_fifo`); no
+    /// device nodes.
+    fn mknod(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        _rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        let _op = self.op(4);
+        let r = (|| -> Result<(u64, Src), Errno> {
+            let fmt = mode & libc::S_IFMT;
+            if ![libc::S_IFREG, libc::S_IFIFO, libc::S_IFSOCK].contains(&fmt) {
+                return Err(Errno::EPERM);
+            }
+            let cpath = self.prepare_create(req, "mknod", parent.0, name)?;
+            let up = self.cfg.upper.join(&cpath);
+            let c = cstr(&up).map_err(err)?;
+            if unsafe { libc::mknod(c.as_ptr(), fmt | (mode & !umask & 0o7777), 0) } != 0 {
+                return Err(err(io::Error::last_os_error()));
+            }
+            fs::set_permissions(
+                &up,
+                std::os::unix::fs::PermissionsExt::from_mode(mode & !umask & 0o7777),
+            )
+            .map_err(err)?;
+            lchown(&up, req.uid(), req.gid()).map_err(err)?;
+            let ino = self.created(parent.0, name, &cpath, false);
+            Ok((ino, Src::Upper(fs::symlink_metadata(&up).map_err(err)?)))
+        })();
+        match r {
+            Ok((ino, src)) => self.reply_entry(reply, ino, &src),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, umask: u32, reply: ReplyEntry) {
+        let _op = self.op(5);
         let r = (|| -> Result<(u64, Src), Errno> {
             let cpath = self.prepare_create(req, "mkdir", parent.0, name)?;
             let up = self.cfg.upper.join(&cpath);
@@ -892,6 +1312,7 @@ impl Filesystem for RfsFs {
     }
 
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _op = self.op(6);
         match self.do_unlink(req, parent.0, name, false) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
@@ -899,6 +1320,7 @@ impl Filesystem for RfsFs {
     }
 
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _op = self.op(7);
         match self.do_unlink(req, parent.0, name, true) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
@@ -906,6 +1328,7 @@ impl Filesystem for RfsFs {
     }
 
     fn symlink(&self, req: &Request, parent: INodeNo, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
+        let _op = self.op(8);
         let r = (|| -> Result<(u64, Src), Errno> {
             let cpath = self.prepare_create(req, "symlink", parent.0, link_name)?;
             let up = self.cfg.upper.join(&cpath);
@@ -930,6 +1353,7 @@ impl Filesystem for RfsFs {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
+        let _op = self.op(9);
         let r = (|| -> Result<(), Errno> {
             if flags.contains(RenameFlags::RENAME_EXCHANGE) || flags.contains(RenameFlags::RENAME_WHITEOUT) {
                 return Err(Errno::EINVAL);
@@ -988,7 +1412,9 @@ impl Filesystem for RfsFs {
                 d.by_name.insert((newparent.0, newname.to_owned()), sino);
                 d.by_ino.insert(sino, (newparent.0, newname.to_owned()));
             }
-            touch_dir(&self.cfg.upper.join(spath.parent().unwrap_or(Path::new(""))));
+            if sbase {
+                touch_dir(&self.cfg.upper.join(spath.parent().unwrap_or(Path::new(""))));
+            }
             Ok(())
         })();
         match r {
@@ -997,28 +1423,63 @@ impl Filesystem for RfsFs {
         }
     }
 
-    fn link(&self, _req: &Request, _ino: INodeNo, _np: INodeNo, _nn: &OsStr, reply: ReplyEntry) {
-        reply.error(Errno::EPERM);
+    /// Hard links (M4: actions in `out/` make them). A base file is copied
+    /// up first. Each name gets its own inode number in rfsd (inodes are
+    /// per path), but both share the upper file: content, size, mode and
+    /// lazy state stay common; `st_ino` differs.
+    fn link(&self, req: &Request, ino: INodeNo, newparent: INodeNo, newname: &OsStr, reply: ReplyEntry) {
+        let _op = self.op(10);
+        let r = (|| -> Result<(u64, Src), Errno> {
+            let (spath, ssrc) = self.lookup_ino(ino.0)?;
+            if self.is_dir(&ssrc) {
+                return Err(Errno::EPERM);
+            }
+            let cpath = self.prepare_create(req, "link", newparent.0, newname)?;
+            self.copy_up(req, &spath, &ssrc)?;
+            let up = self.cfg.upper.join(&cpath);
+            fs::hard_link(self.cfg.upper.join(&spath), &up).map_err(err)?;
+            let new = self.created(newparent.0, newname, &cpath, false);
+            // The source's nlink changed: from now on neither name is cached.
+            self.inval(ino.0);
+            Ok((new, Src::Upper(fs::symlink_metadata(&up).map_err(err)?)))
+        })();
+        match r {
+            Ok((ino, src)) => self.reply_entry(reply, ino, &src),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        let _op = self.op(11);
         let f = flags.0;
         let write = f & libc::O_ACCMODE != libc::O_RDONLY || f & libc::O_TRUNC != 0;
-        let r = (|| -> Result<(File, bool, PathBuf), Errno> {
+        // (own fd for a write open, path the backing reads, blob?, keep
+        // cache, upper file's (dev, ino) from the lookup's stat)
+        let r = (|| -> Result<OpenPlan, Errno> {
             let (path, src) = self.lookup_ino(ino.0)?;
             let up = self.cfg.upper.join(&path);
             if write {
                 self.copy_up(req, &path, &src)?;
                 if let Src::Upper(_) = src {
                     self.check_writable(req, "open_write", &path)?;
+                    self.realize(&up, f & libc::O_TRUNC != 0).map_err(err)?;
                 }
                 let keep = f & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY);
-                return Ok((sys_open(&up, keep, 0).map_err(err)?, false, up));
+                let file = sys_open(&up, keep, 0).map_err(err)?;
+                if f & libc::O_TRUNC != 0 {
+                    strip_suid(&up).map_err(err)?;
+                }
+                return Ok((Some(file), up, false, false, None));
             }
             match src {
-                Src::Upper(_) => {
-                    let keep = f & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOCTTY | libc::O_TRUNC);
-                    Ok((sys_open(&up, keep, 0).map_err(err)?, false, up))
+                Src::Upper(m) => {
+                    if let Some(d) = lazy_of(&up, &m) {
+                        // Served from the blob, like a base file, but never
+                        // FOPEN_KEEP_CACHE: the inode can become real.
+                        let blob = self.blob_path(&d).ok_or(Errno::EIO)?;
+                        return Ok((None, blob, true, false, None));
+                    }
+                    Ok((None, up, false, false, Some(Ident::Upper(m.dev(), m.ino()))))
                 }
                 Src::Base(i) => {
                     let n = self.idx.node(i);
@@ -1026,34 +1487,74 @@ impl Filesystem for RfsFs {
                         return Err(Errno::EISDIR);
                     }
                     let d = self.content(i).map_err(err)?;
-                    let blob = self.blobs.cas().path(&d);
-                    Ok((File::open(&blob).map_err(err)?, true, blob))
+                    Ok((None, self.blobs.cas().path(&d), true, true, None))
                 }
             }
         })();
-        match r {
-            Ok((file, base, bpath)) => {
-                let fh = self.new_fh();
-                let b = self.backing(ino.0, base, &bpath, |f| reply.open_backing(f));
-                let flags = if base && b.is_none() {
-                    FopenFlags::FOPEN_KEEP_CACHE
-                } else {
-                    FopenFlags::empty()
-                };
-                self.files.lock().unwrap().insert(
-                    fh,
-                    Open {
-                        file,
-                        base,
-                        _backing: b.clone(),
-                    },
-                );
-                match b {
-                    Some(id) => reply.opened_passthrough(FileHandle(fh), flags, &id),
-                    None => reply.opened(FileHandle(fh), flags),
-                }
+        let (own, bpath, base, keep, upper_ident) = match r {
+            Ok(v) => v,
+            Err(e) => return reply.error(e),
+        };
+        let open_backing_file = |p: &Path, blob: bool| {
+            if blob {
+                File::open(p)
+            } else {
+                sys_open(p, libc::O_RDWR, 0).or_else(|_| sys_open(p, libc::O_RDONLY, 0))
             }
-            Err(e) => reply.error(e),
+        };
+        // Identity of what the backing reads: a blob, or the upper file
+        // as it is now (stat by path; for a write open, the file just
+        // opened, after any realize).
+        let ident = match (base, upper_ident, &own) {
+            (true, _, _) => Ok(Ident::Blob(bpath.clone())),
+            (false, Some(i), _) => Ok(i),
+            (false, None, Some(file)) => file.metadata().map(|m| Ident::Upper(m.dev(), m.ino())),
+            (false, None, None) => fs::metadata(&bpath).map(|m| Ident::Upper(m.dev(), m.ino())),
+        };
+        let b = match ident {
+            Ok(ident) => self.backing(
+                ino.0,
+                ident,
+                || open_backing_file(&bpath, base),
+                |f| reply.open_backing(f),
+            ),
+            Err(_) => None,
+        };
+        // The daemon's own fd: the write open's, else the backing's, else
+        // (no passthrough) a fresh read-only one.
+        let file = match (own, &b) {
+            (Some(file), _) => Arc::new(file),
+            (None, Some(b)) => b.file.clone(),
+            (None, None) => match File::open(&bpath) {
+                Ok(file) => Arc::new(file),
+                Err(e) => return reply.error(err(e)),
+            },
+        };
+        let fh = self.new_fh();
+        if write {
+            // Before the reply: from here on attrs are served
+            // uncached, and what the kernel held is dropped.
+            self.add_writer(ino.0);
+            self.inval(ino.0);
+        }
+        let flags = if keep && b.is_none() {
+            FopenFlags::FOPEN_KEEP_CACHE
+        } else {
+            FopenFlags::empty()
+        };
+        self.files.lock().unwrap().insert(
+            fh,
+            Open {
+                ino: ino.0,
+                writer: write,
+                file,
+                base,
+                _backing: b.clone(),
+            },
+        );
+        match b {
+            Some(b) => reply.opened_passthrough(FileHandle(fh), flags, &b.id),
+            None => reply.opened(FileHandle(fh), flags),
         }
     }
 
@@ -1068,14 +1569,14 @@ impl Filesystem for RfsFs {
         _lock: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let files = self.files.lock().unwrap();
-        let Some(o) = files.get(&fh.0) else {
+        let _op = self.op(12);
+        let Some(file) = self.files.lock().unwrap().get(&fh.0).map(|o| o.file.clone()) else {
             return reply.error(Errno::EBADF);
         };
         let mut buf = vec![0u8; size as usize];
         let mut n = 0;
         while n < buf.len() {
-            match o.file.read_at(&mut buf[n..], offset + n as u64) {
+            match file.read_at(&mut buf[n..], offset + n as u64) {
                 Ok(0) => break,
                 Ok(k) => n += k,
                 Err(e) => return reply.error(err(e)),
@@ -1096,18 +1597,22 @@ impl Filesystem for RfsFs {
         _lock: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let files = self.files.lock().unwrap();
-        let Some(o) = files.get(&fh.0) else {
+        let _op = self.op(13);
+        let Some(file) = self.files.lock().unwrap().get(&fh.0).map(|o| o.file.clone()) else {
             return reply.error(Errno::EBADF);
         };
-        match o.file.write_all_at(data, offset) {
+        match file.write_all_at(data, offset) {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(err(e)),
         }
     }
 
+    /// ENOSYS on the first call makes the kernel stop sending FLUSH, which
+    /// was a round trip on every close() (M4 W2: Ninja closes several
+    /// out/ files per edge). rfsd has no locks or write-back to flush.
     fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lock: LockOwner, reply: ReplyEmpty) {
-        reply.ok();
+        let _op = self.op(14);
+        reply.error(Errno::ENOSYS);
     }
 
     fn release(
@@ -1120,15 +1625,36 @@ impl Filesystem for RfsFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.files.lock().unwrap().remove(&fh.0);
+        let _op = self.op(15);
+        let o = self.files.lock().unwrap().remove(&fh.0);
+        if let Some(o) = o.filter(|o| o.writer) {
+            let last = {
+                let mut w = self.writers.lock().unwrap();
+                let n = w.get_mut(&o.ino).map(|n| {
+                    *n -= 1;
+                    *n
+                });
+                if n == Some(0) {
+                    w.remove(&o.ino);
+                }
+                n == Some(0)
+            };
+            if last {
+                // Writes through a shared mmap may have moved mtime.
+                self.inval(o.ino);
+            }
+        }
         reply.ok();
     }
 
     fn fsync(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
-        let files = self.files.lock().unwrap();
-        let r = match files.get(&fh.0) {
-            Some(o) if datasync => o.file.sync_data(),
-            Some(o) => o.file.sync_all(),
+        let _op = self.op(16);
+        // Not under the `files` lock: an fsync on the HDD takes ~140 ms
+        // and every open and release needs that lock (M4 W4).
+        let file = self.files.lock().unwrap().get(&fh.0).map(|o| o.file.clone());
+        let r = match file {
+            Some(f) if datasync => f.sync_data(),
+            Some(f) => f.sync_all(),
             None => Ok(()),
         };
         match r {
@@ -1138,6 +1664,7 @@ impl Filesystem for RfsFs {
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let _op = self.op(17);
         match self.listing(ino.0) {
             Ok(l) => {
                 let fh = self.new_fh();
@@ -1152,6 +1679,7 @@ impl Filesystem for RfsFs {
     }
 
     fn readdir(&self, _req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
+        let _op = self.op(18);
         let dirs = self.dirs.lock().unwrap();
         let Some(l) = dirs.get(&fh.0) else {
             return reply.error(Errno::EBADF);
@@ -1179,6 +1707,7 @@ impl Filesystem for RfsFs {
     }
 
     fn readdirplus(&self, _req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
+        let _op = self.op(19);
         let dirs = self.dirs.lock().unwrap();
         let Some(l) = dirs.get(&fh.0) else {
             return reply.error(Errno::EBADF);
@@ -1213,11 +1742,13 @@ impl Filesystem for RfsFs {
     }
 
     fn releasedir(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _flags: OpenFlags, reply: ReplyEmpty) {
+        let _op = self.op(20);
         self.dirs.lock().unwrap().remove(&fh.0);
         reply.ok();
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let _op = self.op(21);
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
         let c = match cstr(&self.cfg.upper) {
             Ok(c) => c,
@@ -1238,11 +1769,19 @@ impl Filesystem for RfsFs {
         );
     }
 
-    fn setxattr(&self, _req: &Request, _ino: INodeNo, _n: &OsStr, _v: &[u8], _f: i32, _p: u32, reply: ReplyEmpty) {
-        reply.error(Errno::from_i32(libc::ENOTSUP));
+    fn setxattr(&self, req: &Request, ino: INodeNo, n: &OsStr, v: &[u8], _f: i32, _p: u32, reply: ReplyEmpty) {
+        let _op = self.op(22);
+        if n != XATTR_LINK {
+            return reply.error(Errno::from_i32(libc::ENOTSUP));
+        }
+        match self.link_blob(req, ino.0, v) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        let _op = self.op(23);
         if name != XATTR_HASH {
             return reply.error(Errno::from_i32(libc::ENODATA));
         }
@@ -1254,6 +1793,7 @@ impl Filesystem for RfsFs {
                     None => self.blobs.hash(n.proj(), &n.oid()).map_err(err),
                 }
             }
+            Ok((p, Src::Upper(m))) => lazy_of(&self.cfg.upper.join(p), &m).ok_or(Errno::from_i32(libc::ENODATA)),
             Ok(_) => Err(Errno::from_i32(libc::ENODATA)),
             Err(e) => Err(e),
         };
@@ -1266,6 +1806,7 @@ impl Filesystem for RfsFs {
     }
 
     fn listxattr(&self, _req: &Request, _ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let _op = self.op(24);
         // The hash attribute is deliberately not listed, so `cp -a` and
         // tar don't copy it onto files outside replayfs.
         if size == 0 {
@@ -1276,6 +1817,7 @@ impl Filesystem for RfsFs {
     }
 
     fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
+        let _op = self.op(25);
         reply.error(Errno::from_i32(libc::ENODATA));
     }
 
@@ -1289,6 +1831,7 @@ impl Filesystem for RfsFs {
         flags: i32,
         reply: ReplyCreate,
     ) {
+        let _op = self.op(26);
         let r = (|| -> Result<(u64, File, Metadata, PathBuf), Errno> {
             let cpath = self.prepare_create(req, "create", parent.0, name)?;
             let up = self.cfg.upper.join(&cpath);
@@ -1301,19 +1844,30 @@ impl Filesystem for RfsFs {
         match r {
             Ok((ino, file, m, up)) => {
                 let fh = self.new_fh();
-                let b = self.backing(ino, false, &up, |f| reply.open_backing(f));
+                let writer = flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0;
+                if writer {
+                    self.add_writer(ino);
+                }
+                let b = self.backing(
+                    ino,
+                    Ident::Upper(m.dev(), m.ino()),
+                    || sys_open(&up, libc::O_RDWR, 0).or_else(|_| sys_open(&up, libc::O_RDONLY, 0)),
+                    |f| reply.open_backing(f),
+                );
                 self.files.lock().unwrap().insert(
                     fh,
                     Open {
-                        file,
+                        ino,
+                        writer,
+                        file: Arc::new(file),
                         base: false,
                         _backing: b.clone(),
                     },
                 );
                 let a = Self::upper_attr(ino, &m);
                 match b {
-                    Some(id) => {
-                        reply.created_passthrough(&ZERO, &a, Generation(0), FileHandle(fh), FopenFlags::empty(), &id)
+                    Some(b) => {
+                        reply.created_passthrough(&ZERO, &a, Generation(0), FileHandle(fh), FopenFlags::empty(), &b.id)
                     }
                     None => reply.created(&ZERO, &a, Generation(0), FileHandle(fh), FopenFlags::empty()),
                 }

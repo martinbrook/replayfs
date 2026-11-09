@@ -174,6 +174,54 @@ impl Cas {
     }
 }
 
+impl Cas {
+    /// M4 lazy output (docs/m4-design.md L3): on an rfsd mount, create
+    /// `dest` as a lazy copy of blob `d` without writing any data: `mknod` a
+    /// temporary file, `setxattr(user.rfs.link, d)` (rfsd checks the blob
+    /// exists and gives the file its size), chmod, rename into place, all
+    /// through the mount so the kernel's caches stay coherent.
+    ///
+    /// `Ok(false)`: the filesystem doesn't take the link (not rfsd, or rfsd
+    /// can't see the blob); nothing is left behind and the caller
+    /// materializes instead. The size is checked after the rename, so a
+    /// filesystem that silently stores the xattr can't leave an empty file
+    /// in place of the output.
+    pub fn link_lazy(&self, d: &Digest, dest: &Path, exec: bool, umask: u32) -> io::Result<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        let size = fs::metadata(self.path(d))?.len();
+        let dir = dest.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(dir)?;
+        let tmp = tmp_name(dir);
+        let c = std::ffi::CString::new(tmp.as_os_str().as_bytes())?;
+        if unsafe { libc::mknod(c.as_ptr(), libc::S_IFREG | 0o600, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let r = unsafe { libc::setxattr(c.as_ptr(), c"user.rfs.link".as_ptr(), d.0.as_ptr().cast(), 32, 0) };
+        if r != 0 {
+            let e = io::Error::last_os_error();
+            let _ = fs::remove_file(&tmp);
+            return match e.raw_os_error() {
+                Some(libc::ENOTSUP) | Some(libc::ENOENT) | Some(libc::EPERM) => Ok(false),
+                _ => Err(e),
+            };
+        }
+        let mode = if exec { 0o777 } else { 0o666 } & !umask;
+        let placed = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)).and_then(|()| fs::rename(&tmp, dest));
+        if let Err(e) = placed {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        let got = fs::symlink_metadata(dest)?.len();
+        if got != size {
+            return Err(io::Error::other(format!(
+                "lazy link of {} has size {got}, blob has {size}",
+                dest.display()
+            )));
+        }
+        Ok(true)
+    }
+}
+
 /// Outputs smaller than this many bytes are byte-copied, not cloned.
 /// Default 0 (only the depfile is copied): run J copied every output under
 /// 64 KiB, and reading their cold blobs cost more than it saved.

@@ -34,6 +34,8 @@
 #   SKIP_SOONG=1  reuse the Ninja files from a previous run
 #   OUT_DIR  build output dir, relative to TOP (default out); another name
 #            keeps an existing out/ untouched
+#   NINJA_LOCK_FILE, NINJA_DEPFILE_DIR  passed to Ninja (patch 0002, M4):
+#            move .ninja_lock and replayed depfiles off out/, e.g. /dev/shm
 #   MIN_PCT  pass threshold (default 95)
 #   JOBS     ninja -j (default 4: JVM actions plus the ~8 GB Ninja graph
 #            overrun 15 GB of RAM at -j8)
@@ -142,7 +144,11 @@ ENVV=(PATH="$ACTION_PATH" LANG=C.UTF-8 TZ=UTC OUT_DIR="$OUT_DIR" ${JDK:+JAVA_HOM
       ${RFS_TRACER:+RFS_TRACER="$RFS_TRACER"} ${RFS_TRACED:+RFS_TRACED="$RFS_TRACED"}
       ${RFS_SEED_HASHCACHE:+RFS_SEED_HASHCACHE="$RFS_SEED_HASHCACHE"} \
       ${RFS_LOG_DIR:+RFS_LOG_DIR="$RFS_LOG_DIR"} \
-      ${RFS_COPY_BELOW:+RFS_COPY_BELOW="$RFS_COPY_BELOW"})
+      ${RFS_COPY_BELOW:+RFS_COPY_BELOW="$RFS_COPY_BELOW"} \
+      ${RFS_LAZY:+RFS_LAZY="$RFS_LAZY"} \
+      ${NINJA_LOCK_FILE:+NINJA_LOCK_FILE="$NINJA_LOCK_FILE"} \
+      ${NINJA_DEPFILE_DIR:+NINJA_DEPFILE_DIR="$NINJA_DEPFILE_DIR"})
+[ -z "${NINJA_DEPFILE_DIR:-}" ] || mkdir -p "$NINJA_DEPFILE_DIR"
 nj() { (cd "$TOP" && env -i "${ENVV[@]}" "$NINJA" -f "$NINJA_FILE" "$@"); }
 # See aosp-exit-test.sh: outputs of no-input edges survive cleans (A7).
 # keep.tar lives outside steps/ and is restored at start, so a run killed
@@ -256,7 +262,10 @@ $PYLOG hash "$TOP" "$S/outputs.list" > "$S/record.sha"
 if [ ! -s "$K.list" ]; then echo "== keep no-input outputs made by the record build"; keep_noinput; fi
 disk "$WORK"
 else
-  [ -s "$K.list" ] && [ -f "$K.tar" ] || die "RECORD=0 needs $K.list and $K.tar from the first run"
+  # An empty steps/keep.list (libbase: no no-input outputs) leaves no keep.tar.
+  if [ ! -f "$S/keep.list" ] || [ -s "$S/keep.list" ]; then
+    [ -s "$K.list" ] && [ -f "$K.tar" ] || die "RECORD=0 needs $K.list and $K.tar from the first run"
+  fi
   PCT=$(head -1 "$WORK/coverage.md" | sed -E 's/^# Coverage: ([0-9.]+)%.*/\1/')
   echo "== 1. skipped (RECORD=0): replaying against $RFS_STORE, results in $R"
 fi
@@ -324,6 +333,10 @@ for e in map(json.loads, open(sys.argv[1])):
   [ -s "$R/replay.diff" ] && fail "$(wc -l < "$R/replay.diff") of $REC recorded outputs differ after replay ($R/replay.diff)" \
     || pass "$REC recorded outputs bit-identical after replay"
 fi
+
+# AFTER_REPLAY: a command run after the replay checks, before the plain
+# build rewrites every output (M4 W2: disk use of lazy outputs).
+if [ -n "${AFTER_REPLAY:-}" ]; then bash -c "$AFTER_REPLAY" || fail "AFTER_REPLAY failed"; fi
 
 if [ "${PLAIN:-0}" = 1 ]; then
   echo "== 3. clean plain build"

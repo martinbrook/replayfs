@@ -67,6 +67,42 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d13"></a>
+
+## D13. M4 closed; remaining plain-build stalls go to M7
+
+**Milestone:** M4. **Decided:** 2026-11-09 by martin.
+
+M4 exit criterion met: full-droid lazy replay with the upper in tmpfs, warm 822 s (< 900 s; W3b r2, 99.97% hits, the 45 misses are Rust cascades as in M3), 0 lazily replayed outputs differ from V4. P4 resume test passed (libbase). W4 plain full-droid build with out/ in rfsd, after the backing-cache fix (7325fab): Ninja 18,456 s, native +10.0%, V3 +2.1%. martin chose to fix the first W4's +13.3% before closing (8 Nov) and to close at the bar. Carried to M7 with D5: slower getattr/fsync/dir ops and ~46 s stalls seen in W4 r2 (HDD 96% full), and treating paths an action deletes before reading as non-inputs (P4 finding).
+
+**Replay-divergence risk:** none new; F1-F11 in [m4-design.md](m4-design.md). The backing cache (F11) reuses a backing only for the same blob or upper (dev, ino); W1 fails with that check removed.
+
+<a id="d12"></a>
+
+## D12. M4: Ninja patch 0002, lock file and replayed depfiles off `out/`
+
+**Milestone:** M4. **Decided:** 2026-11-06 by martin (over "keep as is, measure full droid" and "pause lazy outputs").
+
+W2 showed Ninja's single thread making ~7 FUSE requests per edge once `out/` is in rfsd (~9 ms per edge on the VM vs ~0.4 ms native). `third_party/ninja/0002-*.patch` adds two opt-in variables:
+- `NINJA_LOCK_FILE`: path of the lock file Ninja rewrites before each edge to read the filesystem clock (upstream: `<builddir>/.ninja_lock`), e.g. in `/dev/shm`.
+- `NINJA_DEPFILE_DIR`: for `deps = gcc` edges Ninja passes `--depfile-handoff <dir>/<pid>.<n>.d` to the wrapper. On a replay hit rfs-exec writes the depfile there instead of into `out/`; Ninja reads and deletes the handoff file, and still deletes the `out/` path as usual. On a miss nothing changes (the action writes the depfile into `out/`).
+
+**Replay-divergence risks:**
+- The deps log is built from the handoff copy: same blob as the `out/` depfile would be, so the same deps. W1 2b checks `ninja -t deps` is identical and the next build is a no-op.
+- A stale handoff file (same Ninja pid and sequence number from an earlier crashed run) would be read in place of the real depfile. Handoff names include Ninja's pid; use a fresh directory per build (coverage.sh creates it).
+- The edge start time now comes from the lock file's filesystem clock. If that filesystem's timestamps are finer than `out/`'s, an output could look older than its command start and rebuild next time: slower, not wrong. tmpfs and XFS both have ns timestamps.
+- `-d keepdepfile` users see no depfile in `out/` on replayed edges.
+
+<a id="d11"></a>
+
+## D11. M4: lazy outputs in rfsd's upper layer (L1-L6), W4 included
+
+**Milestone:** M4. **Decided:** 2026-11-06 by martin.
+
+`out/` moves into rfsd's upper layer (ends D8); replayed outputs are lazy files (sparse placeholder + `trusted.rfs.blob`, reads served from the CAS blob, checks answered from the digest, any write makes the file real; depfiles still byte-copied). Plan deviations M4-C1 (only the upper layer in tmpfs, store on HDD) and M4-C2 (no keep-old-mtime) accepted. Validation W1-W4 including the overnight full-droid plain build with `out/` in rfsd (W4). See [m4-design.md](m4-design.md).
+
+**Replay-divergence risk:** design F1-F9; the main one is a write that bypasses rfsd and leaves a stale digest (F2), guarded by realizing on every write open/truncate before the reply and tested by W1.
+
 <a id="d10"></a>
 
 ## D10. M3: index format, fetch source and `.git` (C2-C4)

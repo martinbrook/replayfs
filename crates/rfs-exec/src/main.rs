@@ -2,7 +2,7 @@
 //! (plan section 3.4).
 //!
 //! ```text
-//! rfs-exec [--rule R] [--out P]... [--depfile D] [--console] -- argv...
+//! rfs-exec [--rule R] [--out P]... [--depfile D] [--depfile-handoff H] [--console] -- argv...
 //! ```
 //!
 //! 1. Compute `key0` from argv, cwd, the allowlisted environment and the
@@ -24,6 +24,7 @@
 //! | `RFS_VERBOSE=1`     | print one line per action to stderr |
 //! | `RFS_TRACER`        | `ptrace` (default), `ebpf` or `dual` (M2; see docs/m2-design.md) |
 //! | `RFS_TRACED`        | `rfs-traced` socket (default `/run/rfs-traced.sock` if present) |
+//! | `RFS_LAZY=1`        | M4: on an rfsd mount, replay outputs as lazy files (no data written; docs/m4-design.md) |
 //! | `RFS_SEED_HASHCACHE=0` | don't seed the hash cache with replayed outputs (on by default, decisions D7) |
 //!
 //! Each log line carries a `prof` object (M1+ replay profile): time and
@@ -70,6 +71,9 @@ struct Args {
     rule: Option<String>,
     outs: Vec<PathBuf>,
     depfile: Option<PathBuf>,
+    /// Patched Ninja (NINJA_DEPFILE_DIR): on a replay hit, write the depfile
+    /// here (a real FS) instead of into out/; Ninja reads it from here.
+    depfile_handoff: Option<PathBuf>,
     console: bool,
     argv: Vec<OsString>,
 }
@@ -86,6 +90,7 @@ fn parse_args() -> Result<Args> {
             Some("--rule") => a.rule = Some(val()?.to_string_lossy().into_owned()),
             Some("--out") => a.outs.push(val()?.into()),
             Some("--depfile") => a.depfile = Some(val()?.into()),
+            Some("--depfile-handoff") => a.depfile_handoff = Some(val()?.into()),
             Some("--console") => a.console = true,
             Some("--") => {
                 a.argv = it.collect();
@@ -95,7 +100,7 @@ fn parse_args() -> Result<Args> {
         }
     }
     if a.argv.is_empty() {
-        bail!("usage: rfs-exec [--rule R] [--out P]... [--depfile D] [--console] -- argv...");
+        bail!("usage: rfs-exec [--rule R] [--out P]... [--depfile D] [--depfile-handoff H] [--console] -- argv...");
     }
     Ok(a)
 }
@@ -115,6 +120,23 @@ fn split(var: &str, default: &str, sep: char) -> Vec<String> {
 
 /// Replace this process with `argv` (used for RFS_DISABLE, console actions and
 /// errors before anything ran).
+/// Whether `dir` (or its nearest existing ancestor) is on a FUSE mount.
+fn is_fuse(dir: &Path) -> bool {
+    let mut d = dir;
+    loop {
+        if let Ok(c) = CString::new(d.as_os_str().as_bytes()) {
+            let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statfs(c.as_ptr(), &mut sf) } == 0 {
+                return sf.f_type as i64 == 0x6573_5546;
+            }
+        }
+        match d.parent() {
+            Some(p) => d = p,
+            None => return false,
+        }
+    }
+}
+
 fn exec_plain(argv: &[OsString]) -> ! {
     let c: Vec<CString> = argv.iter().map(|a| CString::new(a.as_bytes()).unwrap()).collect();
     let mut p: Vec<*const libc::c_char> = c.iter().map(|s| s.as_ptr()).collect();
@@ -157,6 +179,9 @@ struct Prof {
     replay_us: u64,
     files: u64,
     copied: u64,
+    /// M4: outputs linked lazily on rfsd (no data written, not seeded).
+    lazy: u64,
+    handoff: u64,
     seed_us: u64,
     seeded: u64,
 }
@@ -184,6 +209,8 @@ impl Prof {
             "replay_us": self.replay_us,
             "files": self.files,
             "copied": self.copied,
+            "lazy": self.lazy,
+            "handoff": self.handoff,
             "seed_us": self.seed_us,
             "seeded": self.seeded,
         })
@@ -429,7 +456,9 @@ impl Ctx {
         let t = Instant::now();
         let seed = std::env::var_os("RFS_SEED_HASHCACHE").is_none_or(|v| v != "0");
         let mut seeds: Vec<(&Path, &Digest)> = Vec::new();
-        let (mut files, mut copied) = (0, 0);
+        let (mut files, mut copied, mut lazy, mut handoff) = (0, 0, 0, 0);
+        let lazy_ok = std::env::var_os("RFS_LAZY").is_some_and(|v| v == "1");
+        let mut on_fuse: BTreeMap<PathBuf, bool> = BTreeMap::new();
         let umask = unsafe {
             let m = libc::umask(0o022);
             libc::umask(m);
@@ -448,6 +477,33 @@ impl Ctx {
                 },
                 Output::Dir => fs::create_dir_all(p)?,
                 Output::File { blob, exec } => {
+                    let is_dep = depfile.as_deref() == Some(p.as_path());
+                    if is_dep {
+                        if let Some(h) = &self.args.depfile_handoff {
+                            // Ninja reads the handoff copy, then deletes the
+                            // out/ path as usual; nothing is written to out/.
+                            fs::write(h, self.store.cas.read(blob)?)
+                                .with_context(|| format!("handing over {}", h.display()))?;
+                            files += 1;
+                            handoff += 1;
+                            continue;
+                        }
+                    }
+                    // Depfiles stay byte-copied (L6): Ninja reads each one
+                    // on its single thread, so it must be in page cache.
+                    let dir = p.parent().unwrap_or(Path::new("/")).to_path_buf();
+                    let try_lazy = lazy_ok && !is_dep && *on_fuse.entry(dir.clone()).or_insert_with(|| is_fuse(&dir));
+                    if try_lazy
+                        && self
+                            .store
+                            .cas
+                            .link_lazy(blob, p, *exec, umask)
+                            .with_context(|| format!("linking {}", p.display()))?
+                    {
+                        files += 1;
+                        lazy += 1;
+                        continue;
+                    }
                     let cloned = self
                         .store
                         .cas
@@ -473,6 +529,8 @@ impl Ctx {
         p.replay_us = us(t);
         p.files = files;
         p.copied = copied;
+        p.lazy = lazy;
+        p.handoff = handoff;
         // Seed only after every write is in its final place: a later write
         // of the same record (a delete, a rename over it) would change the
         // file's stat anyway, but this keeps the rule simple.
