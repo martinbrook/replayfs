@@ -45,7 +45,14 @@ read (risk F11); the daemon reuses the backing's fd instead of opening a
 second one; backing creation is serialized per inode, not globally; I/O runs
 outside the `files` lock. Cloud open bench (tests/m4/open-bench.py, 32
 processes): rfsd open 128 -> 8 us, 113k -> 177k opens/s; with a concurrent
-fsync loop 203 -> 12 us, 88k -> 156k opens/s. W4 rerun pending. Milestone tag:
+fsync loop 203 -> 12 us, 88k -> 156k opens/s. VM open bench: 9,907 ->
+73,095 opens/s (rfsd open 2,923 -> 75 us); W2 libbase outputs = V2. W4 r2
+(9 Nov, same setup, 7325fab): Ninja **18,456 s**: old W4 -2.9%, V3 +2.1%,
+native +10.0% (bar 18,452 s; one run each, so at the bar within noise);
+Soong 479 s. 0 failed edges, 0 source writes, no FUSE errors. rfsd time in
+the Ninja phase 32,541 -> 19,131 s (open + release 25,200 -> 8,400 s);
+getattr, fsync, lookup and dir ops got slower on average and a few ops
+stalled ~46 s (HDD at 96% full during the run; cause not found). Milestone tag:
 **M4**. The P4 resume test (SourceFS comparison) is folded in.
 
 Exit criteria (plan section 4): a full-replay AOSP build materializes only the
