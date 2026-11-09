@@ -77,14 +77,25 @@ say "projects: $OLD $(wc -l < "$WORK/old.list"), $NEW $(wc -l < "$WORK/new.list"
 
 echo "== 2. fetch $OLD into the client's gitdirs"
 B0=$(du -sb "$TOP/.repo" | cut -f1); S=$(now)
-export TOP URL OLD
 # shellcheck disable=SC2016
-awk '{print $1, $2}' "$WORK/old.list" | asuser env TOP="$TOP" URL="$URL" OLD="$OLD" xargs -P "$J" -n 2 sh -c '
+# Through the client's own remote, at depth 1 and with its partial-clone
+# filter: a plain URL fetch ignores both and pulls OLD's whole history with
+# every blob (the first X3 attempt filled the client's disk that way).
+# Stops when the client's disk falls below MIN_FREE_GB.
+MIN_FREE_GB=${MIN_FREE_GB:-60}
+awk '{print $1, $2}' "$WORK/old.list" | asuser env TOP="$TOP" OLD="$OLD" MIN="$MIN_FREE_GB" xargs -P "$J" -n 2 sh -c '
   g=$TOP/.repo/projects/$1.git
   [ -d "$g" ] || exit 0
   git --git-dir="$g" rev-parse -q --verify "refs/tags/$OLD" >/dev/null && exit 0
-  git --git-dir="$g" fetch -q --no-tags "$URL/$0" "+refs/tags/$OLD:refs/tags/$OLD" || echo "fetch failed: $0" >&2' \
+  free=$(df -BG --output=avail "$g" | tail -1 | tr -dc 0-9)
+  [ "$free" -ge "$MIN" ] || { echo "fetch skipped (disk below ${MIN}G): $0" >&2; exit 0; }
+  r=$(git --git-dir="$g" config --get-regexp "^remote\..*\.promisor$" | sed -n "s/^remote\.\(.*\)\.promisor true$/\1/p" | head -1)
+  [ -n "$r" ] || r=$(git --git-dir="$g" remote | head -1)
+  f=$(git --git-dir="$g" config "remote.$r.partialclonefilter" || true)
+  git --git-dir="$g" fetch -q --no-tags --depth 1 ${f:+--filter=$f} "$r" "+refs/tags/$OLD:refs/tags/$OLD" ||
+    echo "fetch failed: $0" >&2' \
   2> >(tee "$WORK/fetch-old.err" >&2)
+grep -q 'fetch skipped' "$WORK/fetch-old.err" && { echo "stopped: client disk below ${MIN_FREE_GB}G" >&2; exit 1; }
 B1=$(du -sb "$TOP/.repo" | cut -f1)
 say "client: fetched $OLD in $(since "$S") s, .repo grew by $(( (B1 - B0) / 1048576 )) MiB; failures: $(grep -c 'fetch failed' "$WORK/fetch-old.err" || true)"
 
