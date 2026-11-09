@@ -1,6 +1,6 @@
 # M4: lazy outputs, design and validation
 
-Status (2026-11-06): design approved (D11, W4 included); L1-L6 built, W1 passes in the cloud
+**M4 DONE 2026-11-09 (D13).** Status (2026-11-06): design approved (D11, W4 included); L1-L6 built, W1 passes in the cloud
 (`sudo tests/m4/w1-test.sh`, also with `RFSD_ARGS=--no-passthrough`). W2 libbase:
 outputs = V2, replay 90 s vs 80 s, the gap is Ninja's per-edge FUSE requests;
 Ninja patch 0002 (D12): W1 passes; W2 rerun all 5,593 outputs = V2, 4,925

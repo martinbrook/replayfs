@@ -67,6 +67,16 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d13"></a>
+
+## D13. M4 closed; remaining plain-build stalls go to M7
+
+**Milestone:** M4. **Decided:** 2026-11-09 by martin.
+
+M4 exit criterion met: full-droid lazy replay with the upper in tmpfs, warm 822 s (< 900 s; W3b r2, 99.97% hits, the 45 misses are Rust cascades as in M3), 0 lazily replayed outputs differ from V4. P4 resume test passed (libbase). W4 plain full-droid build with out/ in rfsd, after the backing-cache fix (7325fab): Ninja 18,456 s, native +10.0%, V3 +2.1%. martin chose to fix the first W4's +13.3% before closing (8 Nov) and to close at the bar. Carried to M7 with D5: slower getattr/fsync/dir ops and ~46 s stalls seen in W4 r2 (HDD 96% full), and treating paths an action deletes before reading as non-inputs (P4 finding).
+
+**Replay-divergence risk:** none new; F1-F11 in [m4-design.md](m4-design.md). The backing cache (F11) reuses a backing only for the same blob or upper (dev, ino); W1 fails with that check removed.
+
 <a id="d12"></a>
 
 ## D12. M4: Ninja patch 0002, lock file and replayed depfiles off `out/`
