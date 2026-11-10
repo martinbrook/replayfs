@@ -126,9 +126,10 @@ fn main() -> Result<()> {
                 revisions: None,
             })?;
             println!(
-                "rfsd import: {} projects ({} skipped, {} unchanged from the listing cache), {} entries ({} converted by .gitattributes, {} with mtime kept), {:.1} s -> {}",
+                "rfsd import: {} projects ({} skipped, {} not in project.list, {} unchanged from the listing cache), {} entries ({} converted by .gitattributes, {} with mtime kept), {:.1} s -> {}",
                 s.projects,
                 s.skipped,
+                s.not_listed,
                 s.cached,
                 s.entries,
                 s.converted,
