@@ -1,9 +1,9 @@
 # M5: Git integration, design and validation
 
-Status (2026-11-09): design approved (D14), X4 moved to M6. G1-G6 built;
+Status (2026-11-10): design approved (D14), X4 moved to M6. G1-G6 built;
 **X1 passes in the cloud** (`sudo tests/m5/x1-test.sh`, also with
-`RFSD_ARGS=--no-passthrough`; M3 V1 and M4 W1 still pass). **X2 passed on the VM**
-(below); X3 not started.
+`RFSD_ARGS=--no-passthrough`; M3 V1 and M4 W1 still pass). **X2 and X3 passed
+on the VM** (below), so the M5 exit criteria (D14) are met; closing is D15.
 Milestone tag: **M5**.
 
 Exit criteria (plan section 4): `git status` / `commit` / `rebase` behave
@@ -170,6 +170,34 @@ M6 work; this design does not touch REAPI.
   revision to a later one (about a week of `android16` branch, revisions to
   be picked): bytes fetched, files changed, sync wall time, kept projects,
   blob bytes fetched before the next build (expected 0).
+  **X3 result (VM, 9-10 Nov, `tests/m5/x3.sh`, git 2.47.3, standing IO cap):**
+  `android-16.0.0_r3` to `android-16.0.0_r4` (AOSP no longer publishes a
+  weekly branch; r4 is the newest tag and the client's revision). Step 2
+  fetches r3 into the client's gitdirs (needed only because the client
+  supplies blob sizes, M5-C2): 339 s, `.repo` +3.4 GiB, 0 failures. A first
+  attempt fetched by URL, which skips the client's partial-clone filter and
+  depth, and pulled 150 GB of full history before it was stopped; step 2 now
+  uses the client's remote with `--depth 1` and its filter, and stops below
+  `MIN_FREE_GB`.
+
+  | Step | Measured |
+  |---|---|
+  | Blobless depth-1 store at r3, 1,002 projects | 232 s, 177 MB, 0 failures |
+  | Import r3 + `rfsd checkout` (993 projects, 1,834,178 entries) | 1,791 s + 107 s (only 317 projects from the listing cache, under the cap) |
+  | Every project at r3 on the mount: HEAD = r3, `status` clean | 993/993, 0 mismatches |
+  | Fetch r4 into the store (commits + trees) | 174 s, +22 MB, 1 failure (a DNS error, `external/OpenCL-CTS`) |
+  | `rfsd sync` r3 to r4 | 148 s: 676 projects moved, 317 unchanged, 0 kept; 1,600,086 of 1,848,969 entries keep their mtime |
+  | Every project at r4 on the mount: HEAD = r4, `status` clean | 1,011/1,011, 0 mismatches |
+  | `ls-files -s` vs the real client at r4 | 1,011/1,011 identical |
+  | Blobs rfsd fetched (both mounts) | 4 (1.9 KB) |
+
+  The project counts are after the client's group filter (r3 manifest 1,002,
+  r4 1,013; X2 also checked 1,011). The store grew to 220 MB in all. The one
+  failed r4 fetch did not show up in any check: Git fetched the missing
+  commit from the promisor remote on demand when `status` needed it (guess,
+  not traced). Not explained: the client's `.repo` grew about 4 GB more
+  during steps 4-7 than step 2 reported. No build ran on the synced tree
+  (X4, M6).
 - **X4 (VM, overnight, optional):** after X3's sync, an incremental `m droid`
   on FUSE with the M4 store and `RFS_LAZY=1`: build succeeds, Ninja reruns
   only edges downstream of changed sources (dirty set equals a real checkout
