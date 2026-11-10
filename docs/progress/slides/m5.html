@@ -1,5 +1,5 @@
 <section id="m5" data-transition="fade" style="background:#14213D;color:#F4F1EA;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
-<h2 style="font-size:72px;font-weight:700;line-height:1.1">M5 exit met: Git in the virtual checkout</h2>
+<h2 style="font-size:72px;font-weight:700;line-height:1.1">M5 done: Git in the virtual checkout</h2>
 <table style="font-size:26px;color:#F4F1EA">
 <tr style="background:#24345A"><th style="width:42%;text-align:left">Test</th><th style="width:22%;text-align:left">Measured</th><th style="width:22%;text-align:left">Compare</th><th style="width:14%;text-align:left">Status</th></tr>
 <tr><td>X1 status, commit, rebase, stash, sync (cloud + CI)</td><td>all pass</td><td>same commits as a real clone</td><td style="color:#8EC1F0">Pass</td></tr>
@@ -11,6 +11,6 @@
 <tr><td>Blobs fetched by rfsd in X3</td><td>4 (1.9 KB)</td><td>expected ~0</td><td style="color:#8EC1F0">Pass</td></tr>
 </table>
 <p style="font-size:26px;line-height:1.4;color:#BFC8D9;width:1660px">Each checkout gets its own .repo client in the upper layer, sharing one blobless object store. rfsd writes the Git index and feeds fsmonitor from its change log.</p>
-<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">AOSP 16 (android-16.0.0_r3 / r4), git 2.47, standing IO cap. Measured 9–10 Nov on the build VM. Close pending (D15).</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">AOSP 16 (android-16.0.0_r3 / r4), git 2.47, standing IO cap. Measured 9–10 Nov on the build VM. Closed as D15.</p>
 <aside>X4, an incremental m droid after a sync, moves to M6 as the start of the realistic-incremental benchmark. Sizes still come from a full mirror (M5-C2). The r3 import took 1,791 s under the IO cap with only a third of the projects in the listing cache.</aside>
 </section>

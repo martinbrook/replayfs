@@ -71,7 +71,7 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 ## D15. M5 closed
 
-**Milestone:** M5. **Proposed:** 2026-11-10, waiting for martin.
+**Milestone:** M5. **Decided:** 2026-11-10 by martin.
 
 M5 exit criteria (D14) met: X1 passes in the cloud and CI (git 2.56): status, commit, amend, stash, rebase, cherry-pick and reset in the checkout match a real clone, and `rfsd sync` keeps a dirty project. X2 (VM, AOSP 16 r4): `ls-files -s` identical to the real client in 1,011/1,011 projects, `git status` in `frameworks/base` 0.45-0.66 s steady (real client 0.81 s), checkout 57 s. X3 (VM): blobless depth-1 store 177 MB, `rfsd sync` from r3 to r4 in 148 s with 0 kept projects, then 1,011/1,011 projects clean at r4 with `ls-files -s` identical to the real client, 4 blobs fetched. Carried on: X4 (incremental `m droid` after a sync) starts M6; sizes still need a full mirror (M5-C2).
 

@@ -3,7 +3,7 @@
 Status (2026-11-10): design approved (D14), X4 moved to M6. G1-G6 built;
 **X1 passes in the cloud** (`sudo tests/m5/x1-test.sh`, also with
 `RFSD_ARGS=--no-passthrough`; M3 V1 and M4 W1 still pass). **X2 and X3 passed
-on the VM** (below), so the M5 exit criteria (D14) are met; closing is D15.
+on the VM** (below), so the M5 exit criteria (D14) are met; M5 closed (D15).
 Milestone tag: **M5**.
 
 Exit criteria (plan section 4): `git status` / `commit` / `rebase` behave
