@@ -1,6 +1,6 @@
 # M6: Shared cache on Buildbarn, design and validation
 
-Status (2026-11-10): **proposal, not approved.** Tier decision made (D16).
+Status (2026-11-10): design approved (D17, answers in section 5). Tier decision D16.
 Milestone tag: **M6**.
 
 Exit criteria (plan section 4): machine B replays a build recorded on
@@ -129,10 +129,10 @@ the LAN. If the link is 1 GbE (not measured yet), ~90 GB of outputs is about
 Proposed M6 exit = Y1 + Y2 + Y4 + Y5 + benchmark (X4 + Y4) pass; Y6 shows no
 cross-host differences outside the known non-reproducible outputs.
 
-## 5. Questions for martin
+## 5. Answers (martin, 2026-11-10, D17)
 
-1. M6-C1: push records only from writer hosts (proposed), or from every host?
-2. M6-C4: can a second VM (clone of the build VM's OS) be B? If not, B1
-   (empty store, same VM) plus my-cluster as a partial B.
-3. M6-C3: r3 to r4 as the "week of sync"?
-4. Y6 (~5 h plain build on B): in or out of the exit?
+1. M6-C1: only writer hosts push (proposed reading).
+2. M6-C4: B1 first (empty store on the build VM), then martin's laptop as the
+   fresh host (B2). Y4 runs on both; Y6 only means something on the laptop.
+3. M6-C3: r3 to r4 is the incremental step.
+4. Y6 is in the exit (on the laptop).

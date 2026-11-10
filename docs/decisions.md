@@ -67,6 +67,16 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d17"></a>
+
+## D17. M6: design S1-S8 approved; B = empty store first, laptop later
+
+**Milestone:** M6. **Decided:** 2026-11-10 by martin.
+
+Approved [m6-design.md](m6-design.md) with these answers: (M6-C1) only writer hosts push, today the build VM, with `origin = "ci"`, and readers accept only `ci` records, so plan 3.6 and D16 both hold; (M6-C4) machine B is first an empty store on the build VM (B1), later martin's laptop as the fresh host (B2); (M6-C3) `android-16.0.0_r3` to `_r4` stands in for "about a week of `repo sync`"; Y6 (plain build on B diffed against B's replay) is part of the exit.
+
+**Replay-divergence risk:** B1 shares the host with A, so it cannot show host-fact differences (R4); those are checked only when Y4 and Y6 run on the laptop.
+
 <a id="d16"></a>
 
 ## D16. Shared cache: local store stays tier 1, every record also goes to Buildbarn
