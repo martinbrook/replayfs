@@ -130,6 +130,35 @@ impl Cas {
         }
     }
 
+    /// M6: start writing a blob whose digest is known in advance (a fetch
+    /// from the shared cache). [`BlobWriter::finish`] commits it only if the
+    /// bytes hash to that digest, so a corrupt or truncated transfer never
+    /// enters the store.
+    pub fn writer(&self, expected: Digest) -> io::Result<BlobWriter<'_>> {
+        fs::create_dir_all(&self.root)?;
+        let tmp = tmp_name(&self.root);
+        let file = io::BufWriter::with_capacity(256 * 1024, fs::File::create(&tmp)?);
+        Ok(BlobWriter {
+            cas: self,
+            tmp,
+            file: Some(file),
+            hasher: blake3::Hasher::new(),
+            expected,
+        })
+    }
+
+    /// [`Cas::writer`] for bytes already in memory.
+    pub fn put_verified(&self, bytes: &[u8], expected: &Digest) -> io::Result<()> {
+        let got = Digest::of(bytes);
+        if got != *expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("blob {} has digest {}", expected.to_hex(), got.to_hex()),
+            ));
+        }
+        self.put_bytes(bytes).map(|_| ())
+    }
+
     pub fn read(&self, d: &Digest) -> io::Result<Vec<u8>> {
         fs::read(self.path(d))
     }
@@ -222,6 +251,51 @@ impl Cas {
     }
 }
 
+/// A blob being written by [`Cas::writer`]. Dropped without `finish`: the
+/// temporary file is removed.
+pub struct BlobWriter<'a> {
+    cas: &'a Cas,
+    tmp: PathBuf,
+    file: Option<io::BufWriter<fs::File>>,
+    hasher: blake3::Hasher,
+    expected: Digest,
+}
+
+impl BlobWriter<'_> {
+    pub fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.hasher.update(data);
+        self.file.as_mut().expect("not finished").write_all(data)
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        let mut f = self.file.take().expect("not finished");
+        f.flush()?;
+        drop(f);
+        let got = Digest(*self.hasher.finalize().as_bytes());
+        if got != self.expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("blob {} has digest {}", self.expected.to_hex(), got.to_hex()),
+            ));
+        }
+        let r = self.cas.commit(&self.tmp, &got);
+        if r.is_err() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+        self.tmp = PathBuf::new();
+        r
+    }
+}
+
+impl Drop for BlobWriter<'_> {
+    fn drop(&mut self) {
+        if !self.tmp.as_os_str().is_empty() {
+            self.file.take();
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
 /// Outputs smaller than this many bytes are byte-copied, not cloned.
 /// Default 0 (only the depfile is copied): run J copied every output under
 /// 64 KiB, and reading their cold blobs cost more than it saved.
@@ -256,5 +330,32 @@ mod tests {
         assert_eq!(fs::read(t.path().join("out/y")).unwrap(), b"blob");
         assert_eq!(fs::read(&out).unwrap(), b"blob");
         assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn verified_writes() {
+        let t = tempfile::tempdir().unwrap();
+        let cas = Cas::new(t.path().join("cas"));
+        let d = Digest::of(b"hello world");
+        let mut w = cas.writer(d).unwrap();
+        w.write(b"hello ").unwrap();
+        w.write(b"world").unwrap();
+        w.finish().unwrap();
+        assert_eq!(cas.read(&d).unwrap(), b"hello world");
+        // Truncated transfer: rejected, nothing left behind.
+        let d2 = Digest::of(b"other bytes");
+        let mut w = cas.writer(d2).unwrap();
+        w.write(b"other").unwrap();
+        assert!(w.finish().is_err());
+        assert!(!cas.contains(&d2));
+        assert!(cas.put_verified(b"wrong", &d2).is_err());
+        assert!(!cas.contains(&d2));
+        drop(cas.writer(d2).unwrap());
+        let left: Vec<_> = fs::read_dir(t.path().join("cas"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp"))
+            .collect();
+        assert!(left.is_empty());
     }
 }

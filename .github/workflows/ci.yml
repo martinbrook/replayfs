@@ -29,3 +29,13 @@ jobs:
       - run: sudo -E env "PATH=$PATH" tests/m3/v1-test.sh
       # M5: Git integration (generated index, fsmonitor hook, rfsd sync).
       - run: sudo -E env "PATH=$PATH" tests/m5/x1-test.sh
+      # M6: shared cache. Y1 on the in-memory fake, then against a real
+      # bb-storage (same image as docs/buildbarn.md).
+      - run: tests/m6/y1-test.sh
+      - run: |
+          mkdir -p /tmp/bb/cas /tmp/bb/ac && chmod -R 777 /tmp/bb
+          docker run -d --name bb-storage -p 8980:8980 \
+            -v $PWD/tests/m6/bb-storage-ci.jsonnet:/config/storage.jsonnet:ro -v /tmp/bb:/storage \
+            ghcr.io/buildbarn/bb-storage:20261023T030055Z-a00415f /config/storage.jsonnet
+          for i in $(seq 60); do ./target/release/rfs-remote check --endpoint grpc://127.0.0.1:8980 && break; sleep 1; done
+          RFS_TEST_ENDPOINT=grpc://127.0.0.1:8980 tests/m6/y1-test.sh || { docker logs bb-storage; exit 1; }

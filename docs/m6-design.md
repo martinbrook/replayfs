@@ -1,6 +1,8 @@
 # M6: Shared cache on Buildbarn, design and validation
 
 Status (2026-11-10): design approved (D17, answers in section 5). Tier decision D16.
+S1-S5 and S7 built (`crates/rfs-remote`, `rfs-exec`); **Y1 passes in the
+cloud** on the in-memory fake cache, and CI runs it against a real bb-storage.
 Milestone tag: **M6**.
 
 Exit criteria (plan section 4): machine B replays a build recorded on
@@ -50,6 +52,36 @@ rfs-remote push --all                                       # backfill an old st
 rfs-remote serve --endpoint grpc://<cache-host>:8980 --store $RFS_STORE &
 RFS_REMOTE=/run/rfs-remote.sock m droid
 ```
+
+### As built
+
+- `crates/rfs-remote`: vendored, wire-compatible subset of the REAPI v2 and
+  ByteStream protos (compiled with protox, no protoc); `client` (BLAKE3 on
+  every call, BatchUpdate/BatchRead up to 3 MiB per batch, ByteStream above);
+  `ac` (AC key = digest of `Action{Command[replayfs/m6/v1, key0]}`, entry
+  paths `r/<created>/<id>` and `b/<id>/<digest>`, merge newest first, 8 per
+  key0); `sync` (push, spool, lookup, fetch); `daemon`; `fake` (in-memory
+  cache with bb-storage's completeness check, for tests).
+- `rfs-remote serve --socket S --endpoint E [--push-store DIR]`: the daemon.
+  With `--push-store` it drains that store's spool every second.
+  `flush`, `drain`, `push-all [--origin-override ci]`, `check`, `origins`,
+  `fake-serve` as in the module doc.
+- `rfs-exec`: `RFS_REMOTE=<socket>` asks the daemon after a local miss
+  (`prof.remote` = `hit`/`miss`/`error`, `remote_us`, `remote_bytes` in
+  exec.jsonl); `RFS_REMOTE_PUSH=1` makes records `ci` and spools them.
+- Cache down: the daemon fails lookups fast for 15 s after an unreachable
+  error, so a build doesn't wait a connect timeout per action.
+- Local store additions: `Cas::writer` / `put_verified` (commit only if the
+  bytes hash to the expected digest), `Store::put_record_json`,
+  `record_files`, `has_record`, `all_keys`, `spool`.
+- **Y1** (`tests/m6/y1-test.sh`, M0 CMake project): writer records and
+  pushes; reader with an empty store replays 9/9 from the cache,
+  bit-identical, all records `ci`; second replay local; cache down: all
+  misses, outputs identical, nothing queued. Also 7 tests in
+  `crates/rfs-remote/tests/remote.rs`: evicted blob hides the entry, corrupt
+  blobs and records rejected, `local` records not pushed or accepted, merge
+  of two writers, spool recovery after a failed push and a crash, daemon over
+  the socket.
 
 ## 2. Contradictions with the plan
 

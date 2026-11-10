@@ -63,9 +63,16 @@ impl Store {
 
     pub fn put_record(&self, rec: &ActionRecord) -> Result<PathBuf> {
         let json = serde_json::to_vec(rec).context("serializing record")?;
-        let dir = self.key_dir(&rec.key0);
-        let path = dir.join(format!("{}.json.zst", Digest::of(&json).to_hex()));
-        atomic_write(&path, &compress_record(&json)?)?;
+        self.put_record_json(&rec.key0, &json)
+    }
+
+    /// M6: store a record exactly as `json` (a record fetched from the
+    /// shared cache keeps its id, the BLAKE3 of these bytes). The caller has
+    /// checked that `json` parses as a record under `key0`.
+    pub fn put_record_json(&self, key0: &Digest, json: &[u8]) -> Result<PathBuf> {
+        let dir = self.key_dir(key0);
+        let path = dir.join(format!("{}.json.zst", Digest::of(json).to_hex()));
+        atomic_write(&path, &compress_record(json)?)?;
         self.prune(&dir);
         Ok(path)
     }
@@ -122,6 +129,49 @@ impl Store {
             })
             .collect();
         (recs, bytes)
+    }
+
+    /// M6: record files under `key0`, newest first.
+    pub fn record_files(&self, key0: &Digest) -> Vec<PathBuf> {
+        Self::entries_newest_first(&self.key_dir(key0))
+    }
+
+    /// M6: whether the record with id `id` (BLAKE3 of its JSON) is stored
+    /// under `key0`.
+    pub fn has_record(&self, key0: &Digest, id: &str) -> bool {
+        let d = self.key_dir(key0);
+        d.join(format!("{id}.json.zst")).exists() || d.join(format!("{id}.json")).exists()
+    }
+
+    /// M6: every key0 that has a record directory.
+    pub fn all_keys(&self) -> impl Iterator<Item = Digest> {
+        let ls = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
+        ls(&self.root.join("ac")).flat_map(move |a| {
+            let pre = a.file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
+            ls(&a)
+                .filter_map(|k| Digest::from_hex(&format!("{pre}{}", k.file_name()?.to_str()?)))
+                .collect::<Vec<_>>()
+        })
+    }
+
+    /// M6 push spool: `<root>/push/<key0>`, one empty file per key0 whose
+    /// records still have to go to the shared cache (docs/m6-design.md S5).
+    pub fn spool_dir(&self) -> PathBuf {
+        self.root.join("push")
+    }
+
+    /// Queue `key0` for upload. Creating the entry again while a push of it
+    /// is in flight is fine: the pusher renames an entry away before it
+    /// reads the records, so a record added later is pushed next round.
+    pub fn spool(&self, key0: &Digest) -> Result<()> {
+        let dir = self.spool_dir();
+        fs::create_dir_all(&dir)?;
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(key0.to_hex()))?;
+        Ok(())
     }
 
     /// Append one JSON line to `<root>/log/<name>.jsonl`, or to
