@@ -83,6 +83,25 @@ RFS_REMOTE=/run/rfs-remote.sock m droid
   of two writers, spool recovery after a failed push and a crash, daemon over
   the socket.
 
+### Results on the build VM (2026-11-10)
+
+- **Y0 passed.** `rfs-remote check` from the VM to `<cache-host>`: BLAKE3
+  offered (`digest_functions=[9, 10, 3, 2, 1, 8, 5, 6]`). `rfs-remote bench`
+  (256 MiB blob + 4,000 x 16 KiB, two runs): large blobs 113-115 MB/s up,
+  107-109 MB/s down (gigabit line rate; the VM's virtio NIC reports no
+  speed); small blobs 2,620-2,670/s up, 1,570-2,050/s down. Before the
+  HTTP/2 window fix (16 MiB stream window) a ByteStream upload ran at
+  25 MB/s even locally. So a fresh host that fetches all ~90 GB of
+  full-droid outputs needs about 14 min of transfer at best (S6).
+- **Y1 passed against the real bb-storage** (`RFS_TEST_ENDPOINT`, 28.6 s):
+  9/9 replayed from the cache into an empty store, bit-identical; cache-down
+  case all misses with identical outputs. On the VM, building `rfs-ebpf`
+  needs `CLANG=<aosp>/prebuilts/clang/host/linux-x86/clang-r574158/bin/clang`
+  (no system clang), also for the test scripts.
+- **The V4 store was recorded at `android-16.0.0_r4`** (1,011/1,011 pinned
+  SHAs = the r4 tags) and the VM's client is at r4. X4 therefore needs a new
+  record run at r3 before the incremental build at r4.
+
 ## 2. Contradictions with the plan
 
 - **M6-C1 (plan 3.6 vs D16).** Plan 3.6: only CI-provenance records go to the
