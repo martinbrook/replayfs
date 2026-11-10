@@ -15,6 +15,7 @@ fuser = "0.18"
 memmap2 = "0.9"
 roxmltree = "0.20"
 serde_json.workspace = true
+sha1 = "0.10"
 
 [dev-dependencies]
 tempfile.workspace = true

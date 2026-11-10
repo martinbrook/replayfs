@@ -4,6 +4,8 @@
 
 pub mod blobs;
 pub mod fs;
+pub mod git;
 pub mod import;
 pub mod index;
 pub mod shell;
+pub mod sync;

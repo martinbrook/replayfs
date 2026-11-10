@@ -14,13 +14,13 @@ section aside{display:none}
 ul,ol{padding-left:1.2em}
 </style></head><body>
 <section id="cover" data-transition="fade" style="background:#14213D;color:#F4F1EA;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px;display:flex;flex-direction:column;justify-content:space-between">
-<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;color:#F0A35E;letter-spacing:2px;text-transform:uppercase">replayfs · status 9 Nov 2026</p>
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;color:#F0A35E;letter-spacing:2px;text-transform:uppercase">replayfs · status 10 Nov 2026</p>
 <div style="display:flex;flex-direction:column;gap:32px">
 <h1 style="font-size:120px;font-weight:700;line-height:1.05">Plan and progress</h1>
-<p style="font-size:44px;line-height:1.3;color:#BFC8D9;width:1400px">Build-step record and replay for AOSP 16 on a virtual checkout. Five of eight milestones done: M4 (lazy outputs) passed 9 Nov, full-droid warm replay 822 s on tmpfs.</p>
+<p style="font-size:44px;line-height:1.3;color:#BFC8D9;width:1400px">Build-step record and replay for AOSP 16 on a virtual checkout. Six of eight milestones done: M5 (Git integration) passed 10 Nov, git status and repo sync work in the virtual checkout.</p>
 </div>
 <div style="display:flex;gap:64px">
-<div style="display:flex;flex-direction:column;gap:4px"><p style="font-size:72px;font-weight:700;color:#F0A35E">5 / 8</p><p style="font-size:24px;color:#BFC8D9">milestones done (M0–M4)</p></div>
+<div style="display:flex;flex-direction:column;gap:4px"><p style="font-size:72px;font-weight:700;color:#F0A35E">6 / 8</p><p style="font-size:24px;color:#BFC8D9">milestones done (M0–M5)</p></div>
 <div style="display:flex;flex-direction:column;gap:4px"><p style="font-size:72px;font-weight:700;color:#F0A35E">100.00%</p><p style="font-size:24px;color:#BFC8D9">full-droid actions cacheable</p></div>
 <div style="display:flex;flex-direction:column;gap:4px"><p style="font-size:72px;font-weight:700;color:#F0A35E">7,080 → 722 s</p><p style="font-size:24px;color:#BFC8D9">full-droid replay, first vs best</p></div>
 </div>
@@ -55,10 +55,10 @@ ul,ol{padding-left:1.2em}
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">Lazy outputs</h3>
 <p style="font-size:24px;line-height:1.35;color:#4A5568">Full-droid warm replay 822 s on tmpfs (target &lt; 900 s), out/ 17 GB real of 128 GB, resume after kill -9 passes.</p>
 </div>
-<div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
-<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M5 · PLANNED</p>
+<div style="display:flex;flex-direction:column;gap:12px;background:#FFFFFF;padding:32px;border:2px solid #2F6FB0;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#2F6FB0">M5 · DONE 10 Nov</p>
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">Git integration</h3>
-<p style="font-size:24px;line-height:1.35;color:#4A5568">Checkout follows Git and repo state.</p>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">git status 0.5 s in frameworks/base; sync r3 → r4 in 148 s, all 1,011 projects match the real client.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M6 · PLANNED</p>
@@ -129,6 +129,23 @@ ul,ol{padding-left:1.2em}
 <p style="font-size:26px;line-height:1.4;color:#BFC8D9;width:1660px">0 lazily replayed outputs differ from V4. The 93 diffs are images from the 45 Rust-cascade misses (99.97% hits), as in M3.</p>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">Replay of the M3 V4 store, store on HDD (M4-C1), upper in a 40 GB tmpfs. Measured 6–8 Nov on VM 101.</p>
 <aside>Ninja patch 0002 (D12) moves the per-edge lock file and replayed depfiles off FUSE: libbase action window 26 → 13 s. Warm is not faster than M3: each lazy link is four FUSE requests, about 2 ms of rfsd time, and rfsd threads are mostly idle, so this looks like CPU queueing with 32 actions on 32 cores (guess). tmpfs helps cold only.</aside>
+</section>
+
+<section id="m5" data-transition="fade" style="background:#14213D;color:#F4F1EA;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<h2 style="font-size:72px;font-weight:700;line-height:1.1">M5 done: Git in the virtual checkout</h2>
+<table style="font-size:26px;color:#F4F1EA">
+<tr style="background:#24345A"><th style="width:42%;text-align:left">Test</th><th style="width:22%;text-align:left">Measured</th><th style="width:22%;text-align:left">Compare</th><th style="width:14%;text-align:left">Status</th></tr>
+<tr><td>X1 status, commit, rebase, stash, sync (cloud + CI)</td><td>all pass</td><td>same commits as a real clone</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>X2 checkout of 1,011 projects</td><td>57 s, .repo 264 MB</td><td>ls-files = real client 1,011/1,011</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>X2 git status, frameworks/base, cold / steady</td><td>35 / 0.5 s</td><td>real client 303 / 0.81 s</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>X3 blobless depth-1 store, 1,002 projects</td><td>232 s, 177 MB</td><td>no blobs downloaded</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>X3 rfsd sync r3 → r4</td><td>148 s</td><td>676 moved, 0 kept, 87% mtimes kept</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>X3 after sync: HEAD, status, ls-files</td><td>1,011/1,011</td><td>= real client at r4</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Blobs fetched by rfsd in X3</td><td>4 (1.9 KB)</td><td>expected ~0</td><td style="color:#8EC1F0">Pass</td></tr>
+</table>
+<p style="font-size:26px;line-height:1.4;color:#BFC8D9;width:1660px">Each checkout gets its own .repo client in the upper layer, sharing one blobless object store. rfsd writes the Git index and feeds fsmonitor from its change log.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">AOSP 16 (android-16.0.0_r3 / r4), git 2.47, standing IO cap. Measured 9–10 Nov on the build VM. Closed as D15.</p>
+<aside>X4, an incremental m droid after a sync, moves to M6 as the start of the realistic-incremental benchmark. Sizes still come from a full mirror (M5-C2). The r3 import took 1,791 s under the IO cap with only a third of the projects in the listing cache.</aside>
 </section>
 
 <script>

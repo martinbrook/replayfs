@@ -96,8 +96,16 @@ pass "tree identical to git checkouts ($(listing "$MNT" | wc -l) lines, incl. eo
 # Listing cache: a re-import reuses unchanged projects and gives the same index.
 same_index() { python3 - "$1" "$2" <<'P'
 import sys
-a, b = (open(f, "rb").read() for f in sys.argv[1:])
-sys.exit(0 if len(a) == len(b) and a[:24] == b[:24] and a[32:] == b[32:] else 1)  # bytes 24..32: mtime
+def norm(f):
+    # Blank the import time: header bytes 24..32 and (RFSIDX03, M5) the
+    # mtime table, whose slot 0 is the import time.
+    a = bytearray(open(f, "rb").read())
+    a[24:32] = bytes(8)
+    if a[:8] == b"RFSIDX03":
+        off, n = int.from_bytes(a[64:72], "little"), int.from_bytes(a[72:80], "little")
+        a[off:off + 8 * n] = bytes(8 * n)
+    return bytes(a)
+sys.exit(0 if norm(sys.argv[1]) == norm(sys.argv[2]) else 1)
 P
 }
 imp() { "$RFSD" import --top "$C" --manifest "$WORK/manifest.xml" --store "$WORK/store" -j 4 --index "$@"; }

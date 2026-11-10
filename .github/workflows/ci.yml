@@ -27,3 +27,5 @@ jobs:
       # M3: rfsd virtual checkout (FUSE). The runner's kernel may predate
       # passthrough (6.9); rfsd then serves reads through the daemon.
       - run: sudo -E env "PATH=$PATH" tests/m3/v1-test.sh
+      # M5: Git integration (generated index, fsmonitor hook, rfsd sync).
+      - run: sudo -E env "PATH=$PATH" tests/m5/x1-test.sh

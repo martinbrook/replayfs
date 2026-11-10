@@ -67,6 +67,26 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d15"></a>
+
+## D15. M5 closed
+
+**Milestone:** M5. **Decided:** 2026-11-10 by martin.
+
+M5 exit criteria (D14) met: X1 passes in the cloud and CI (git 2.56): status, commit, amend, stash, rebase, cherry-pick and reset in the checkout match a real clone, and `rfsd sync` keeps a dirty project. X2 (VM, AOSP 16 r4): `ls-files -s` identical to the real client in 1,011/1,011 projects, `git status` in `frameworks/base` 0.45-0.66 s steady (real client 0.81 s), checkout 57 s. X3 (VM): blobless depth-1 store 177 MB, `rfsd sync` from r3 to r4 in 148 s with 0 kept projects, then 1,011/1,011 projects clean at r4 with `ls-files -s` identical to the real client, 4 blobs fetched. Carried on: X4 (incremental `m droid` after a sync) starts M6; sizes still need a full mirror (M5-C2).
+
+**Replay-divergence risk:** M1-M8 in [m5-design.md](m5-design.md); the stale hash-cache hit after a sync (M1) is guarded by a new ctime on every import (X1 step 6). No build has yet run on a synced tree, so M1 is not yet tested at AOSP scale (X4).
+
+<a id="d14"></a>
+
+## D14. M5: Git integration design G1-G7, validation X1-X3
+
+**Milestone:** M5. **Decided:** 2026-11-09 by martin.
+
+Approved [m5-design.md](m5-design.md) as proposed: a per-checkout repo client in the upper layer sharing one blobless object store per machine (G1/G2, contradicts plan 3.3: M5-C1), a Git index written by rfsd with the FUSE stat data (G3), an fsmonitor v2 hook fed from rfsd's change log with every write logged (G4), per-entry mtime generations with a fresh ctime on every import (G5), `rfsd sync` as fetch + incremental import + remount with a dirty project kept at its old revision (G6, M5-C3/C4), repo compatibility (G7). Sizes still come from a full mirror (M5-C2). M5 exit = X1 (cloud) + X2 + X3 (VM); the overnight incremental build X4 moves to M6 as the start of its realistic-incremental benchmark.
+
+**Replay-divergence risk:** design M1-M8; the main one is a stale hash-cache hit after a sync (inodes reassigned, mtimes kept), guarded by a new ctime for every node on every import and tested in X1 step 6.
+
 <a id="d13"></a>
 
 ## D13. M4 closed; remaining plain-build stalls go to M7
