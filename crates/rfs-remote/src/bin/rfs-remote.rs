@@ -6,6 +6,7 @@
 //! rfs-remote push-all --endpoint E --store DIR [--origin-override ci] [--jobs N]
 //! rfs-remote drain --endpoint E --store DIR    # push the spool once, without a daemon
 //! rfs-remote check --endpoint E                # GetCapabilities (BLAKE3 needed)
+//! rfs-remote bench --endpoint E [--store DIR]  # Y0: upload + read back 256 MiB and 4,000 small blobs
 //! rfs-remote origins --store DIR               # count local records by provenance origin
 //! rfs-remote fake-serve --listen ADDR          # in-memory test cache
 //! ```
@@ -169,6 +170,54 @@ async fn run() -> Result<()> {
             }
             Ok(())
         }
+        "bench" => {
+            let r = checked(&o).await?;
+            let t = tempfile_dir(&o)?;
+            let s = Store::open(&t)?;
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos() as u64;
+            let mut x = seed | 1;
+            let mut rnd = |n: usize| -> Vec<u8> {
+                (0..n)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x as u8
+                    })
+                    .collect()
+            };
+            let big = s.cas.put_bytes(&rnd(256 << 20))?;
+            let small: Vec<_> = (0..4000)
+                .map(|_| s.cas.put_bytes(&rnd(16 << 10)))
+                .collect::<Result<_, _>>()?;
+            let mut blobs = vec![(big, 256u64 << 20)];
+            blobs.extend(small.iter().map(|d| (*d, 16u64 << 10)));
+            let t0 = Instant::now();
+            r.upload_from_cas(&s.cas, &blobs[..1]).await?;
+            let up_big = t0.elapsed().as_secs_f64();
+            let t0 = Instant::now();
+            r.upload_from_cas(&s.cas, &blobs[1..]).await?;
+            let up_small = t0.elapsed().as_secs_f64();
+            let missing = r.find_missing(&blobs).await?.len();
+            let s2 = Store::open(&t.join("read"))?;
+            let t0 = Instant::now();
+            r.fetch_into(&s2.cas, &blobs[..1]).await?;
+            let down_big = t0.elapsed().as_secs_f64();
+            let t0 = Instant::now();
+            r.fetch_into(&s2.cas, &blobs[1..]).await?;
+            let down_small = t0.elapsed().as_secs_f64();
+            let mb = |b: f64, t: f64| b / t / 1e6;
+            println!(
+                "{}",
+                json!({"missing_after_upload": missing,
+                    "big_up_MBps": mb(268435456.0, up_big), "big_down_MBps": mb(268435456.0, down_big),
+                    "small_up_blobs_per_s": 4000.0 / up_small, "small_down_blobs_per_s": 4000.0 / down_small})
+            );
+            let _ = std::fs::remove_dir_all(&t);
+            Ok(())
+        }
         "origins" => {
             let s = o.store()?;
             let mut m = std::collections::BTreeMap::<String, u64>::new();
@@ -194,6 +243,13 @@ async fn run() -> Result<()> {
         }
         c => bail!("unknown command {c}"),
     }
+}
+
+fn tempfile_dir(o: &Opts) -> Result<PathBuf> {
+    let base = o.store.clone().unwrap_or_else(std::env::temp_dir);
+    let d = base.join(format!("rfs-remote-bench.{}", std::process::id()));
+    std::fs::create_dir_all(&d)?;
+    Ok(d)
 }
 
 #[tokio::main]

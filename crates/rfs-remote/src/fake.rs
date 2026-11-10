@@ -63,6 +63,8 @@ impl Fake {
         let inc = tokio_stream::wrappers::TcpListenerStream::new(l);
         tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
+                .initial_stream_window_size(Some(16 << 20))
+                .initial_connection_window_size(Some(64 << 20))
                 .add_service(ActionCacheServer::new(self.clone()))
                 .add_service(
                     ContentAddressableStorageServer::new(self.clone())

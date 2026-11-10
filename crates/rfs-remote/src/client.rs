@@ -92,6 +92,9 @@ impl Remote {
             .context("bad endpoint")?
             .connect_timeout(Duration::from_secs(5))
             .tcp_nodelay(true)
+            // Large ByteStream uploads stall on the 64 KiB HTTP/2 default window.
+            .initial_stream_window_size(Some(16 << 20))
+            .initial_connection_window_size(Some(64 << 20))
             .http2_keep_alive_interval(Duration::from_secs(30))
             .connect_lazy();
         Ok(Remote {
