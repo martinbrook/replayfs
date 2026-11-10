@@ -67,6 +67,16 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d16"></a>
+
+## D16. Shared cache: local store stays tier 1, every record also goes to Buildbarn
+
+**Milestone:** M6. **Decided:** 2026-11-10 by martin. Closes the plan section 7 question "Buildbarn from day one vs. local store until M6".
+
+The local store stays as the first tier: lookups go local first, then Buildbarn. Every record and every blob it references (outputs, stdout, stderr) is also written to Buildbarn's CAS and AC, synchronously or by a background upload, so a fresh host with an empty local store can replay fully from Buildbarn. The local copy only speeds up repeat replays on the same machine and keeps builds working when the cache host is down. Design: [m6-design.md](m6-design.md) (S4, S5).
+
+**Replay-divergence risk:** an AC entry visible before all of its blobs are in the CAS would let another host replay a partial set of outputs. Guard: upload blobs first and the AC entry last, the AC's CAS completeness check, and a reader that fetches and BLAKE3-checks every blob of a record before writing any output (m6-design.md R1, R2). A background upload that has not finished yet only causes misses on other hosts.
+
 <a id="d15"></a>
 
 ## D15. M5 closed
@@ -251,6 +261,6 @@ Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git
 
 ## Still open (plan section 7)
 
-- Buildbarn from day one vs. local store until M6. M0 uses the local store.
+- None. Buildbarn vs. local store was decided in D16 (local store as tier 1, everything also in Buildbarn).
 
 Plan section 0/4 says ~200k actions; AOSP 15 `sdk_car_x86_64` droid is 131k (see [m1.md](m1.md)).

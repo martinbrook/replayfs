@@ -180,6 +180,6 @@ The obvious approach is to let the FUSE daemon record accesses. On its own, that
 
 - [x] Ptrace-only for M0, or go straight to eBPF? **Ptrace + seccomp for M0** (see [decisions.md](decisions.md#d1)).
 - [x] Ninja patch vs. a `/bin/sh` shim as the action hook. **Ninja patch** (see [decisions.md](decisions.md#d2)).
-- [ ] Use Buildbarn from day one, or keep a local store until M6.
+- [x] Use Buildbarn from day one, or keep a local store until M6. **Local store until M6, then local store as tier 1 with every record and blob also in Buildbarn** (see [decisions.md](decisions.md#d16)).
 - [x] Fixed mount path vs. root-rewriting for action identity. **Fixed mount path per checkout** (see [decisions.md](decisions.md#d6)).
 - [x] Whether ART/Java steps are in scope for M1 or frozen as in the BuildStream work. **In scope, on a scoped target on martin's PC** (see [decisions.md](decisions.md#d3)).

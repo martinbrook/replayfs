@@ -1,0 +1,138 @@
+# M6: Shared cache on Buildbarn, design and validation
+
+Status (2026-11-10): **proposal, not approved.** Tier decision made (D16).
+Milestone tag: **M6**.
+
+Exit criteria (plan section 4): machine B replays a build recorded on
+machine A; provenance rules enforced; a benchmark reports hit rate and wall
+time for a full replay and for a realistic incremental build (record at
+commit A, build after about a week of `repo sync`). D14 adds: M6 starts with
+X4, the incremental `m droid` on a synced tree.
+
+## 0. Where we start
+
+- Local store (`crates/rfs-store`): blobs in `<store>/cas/` keyed by **BLAKE3**
+  of the content; up to 8 records per `key0` in `<store>/ac/<key0>/<h>.json.zst`.
+  `rfs-exec` looks up records, re-verifies every read on this host, and
+  replays only if every output blob is in the local CAS.
+- Records hold absolute paths (C6); every checkout mounts at one fixed path (D6).
+- Host reads under `/usr`, `/lib`, `/etc`, ... are recorded and verified one
+  by one. Some host facts are **dropped, not verified** (`policy.rs`:
+  `/proc/cpuinfo`, `/proc/meminfo`, `osrelease`, cgroup limits, `/proc/mounts`,
+  IPv6 interface list). Until now A and B were always the same machine, so
+  these never mattered. In M6 they do (risk R4).
+- Buildbarn: one bb-storage node (`<cache-host>`, [buildbarn.md](buildbarn.md)),
+  CAS 640 GiB + AC 16 GiB, ring buffers, AC checks CAS completeness, no
+  auth, no remote execution. Its capabilities list BLAKE3.
+- Full-droid V4 store on the VM: ~93 GB (records + blobs), ~223k actions.
+
+## 1. Proposal
+
+| # | Proposal | Detail |
+|---|---|---|
+| S1 | REAPI with the BLAKE3 digest function | Local keys are already BLAKE3 of the content, so local CAS key = remote CAS key and nothing is rehashed. Every request sets `digest_function = BLAKE3`. Checked first by Y0. |
+| S2 | One AC entry per `key0` | AC key = digest of a fixed synthetic `Action` built from `key0` (and a namespace version `replayfs/m6/v1`). `ActionResult.output_files` lists the up-to-8 newest **record blobs** plus **every blob they reference** (outputs, stdout, stderr). bb-storage's completeness check then refuses to return the entry once any of those blobs is evicted. Push = get, merge, keep newest 8, update. A lost update in a race drops a record: a miss, never a wrong hit. |
+| S3 | `rfs-remote` daemon (new crate) | One gRPC channel (`tonic`) to Buildbarn, a Unix socket for `rfs-exec`. Needed because a build starts ~223k short-lived `rfs-exec` processes; a gRPC connection and runtime per process would cost more than a local lookup. Same shape as `rfs-traced`. |
+| S4 | Read path: local first, then remote | Unchanged local lookup. On a local miss (no record, none verifies, or a blob missing) `rfs-exec` asks `rfs-remote`: `GetActionResult(key0)`, record blobs written into the local `ac/` dir, reads verified **locally exactly as today**, then the chosen record's missing blobs fetched into the local CAS (BatchReadBlobs for small ones, ByteStream above ~4 MiB), each **BLAKE3-checked before its atomic rename**. Only then replay. Any error, timeout or daemon down = run the action. Per-build negative cache for AC misses. |
+| S5 | Write path: every record also lands in Buildbarn (D16) | After `put_record`, `rfs-exec` drops a spool entry in `<store>/push/`. `rfs-remote` drains it: `FindMissingBlobs` over all referenced blobs, upload the missing ones, and **only then** update the AC entry. The spool survives crashes and pushes are idempotent. `rfs-remote flush` waits for an empty spool (end of a record build); `rfs-remote push --all` backfills an existing store (the V4 store). |
+| S6 | Lazy outputs (M4) on a fresh host | Phase 1: blobs are fetched at hit time, so rfsd's lazy files keep pointing into the local CAS and nothing in rfsd changes. Phase 2, only if Y4 is fetch-bound: rfsd fetches a blob from Buildbarn on first open. |
+| S7 | Provenance | Hosts set `RFS_REMOTE_PUSH=1` to be writers; their records get `provenance.origin = "ci"` and are pushed. Readers accept remote records only with `origin = "ci"` (`RFS_REMOTE_ACCEPT=ci`). Records made with push off stay local. See M6-C1. |
+| S8 | Remote records seed nothing else | A fetched record is stored locally like a local one (with its origin kept), so a second replay on B is local-only. Hash-cache seeding (D7) works as today. |
+
+```sh
+# writer (build VM, A)
+rfs-remote serve --endpoint grpc://<cache-host>:8980 --store $RFS_STORE &
+RFS_REMOTE=/run/rfs-remote.sock RFS_REMOTE_PUSH=1 m droid    # records + push
+rfs-remote flush                                            # spool empty
+rfs-remote push --all                                       # backfill an old store
+
+# reader (fresh host, B): empty $RFS_STORE, same fixed mount path
+rfs-remote serve --endpoint grpc://<cache-host>:8980 --store $RFS_STORE &
+RFS_REMOTE=/run/rfs-remote.sock m droid
+```
+
+## 2. Contradictions with the plan
+
+- **M6-C1 (plan 3.6 vs D16).** Plan 3.6: only CI-provenance records go to the
+  shared cache. D16 (martin): every record and output also lands in
+  Buildbarn. Proposed reading: every record a **writer** host makes is
+  pushed; today the build VM is the only writer, so both hold. If martin
+  wants records from every machine pushed (developer machines too), plan 3.6
+  changes and readers must accept `local` records. **Needs martin's call.**
+- **M6-C2 (enforcement).** Buildbarn has no auth (LAN-only, 2026-11-07), so
+  "provenance rules enforced" can only be enforced by the client: any host on
+  the LAN can write an AC entry. Real enforcement needs auth/TLS on the cache
+  or signed records (M7 or before the cache leaves the LAN).
+- **M6-C3 ("about a week of `repo sync`").** AOSP no longer publishes a weekly
+  branch (found in X3); the nearest real step is one release tag
+  (`android-16.0.0_r3` to `_r4`). The benchmark uses that and reports the
+  number of projects and files changed, so the size of the step is visible.
+- **M6-C4 (machine B).** The exit criterion needs a second machine. Proposed:
+  a clone of the build VM's OS with an empty store (B2). An empty store on the
+  same VM (B1) is a cheaper first step but cannot catch host differences (R4).
+- Minor: plan 3.1 puts a "record list" blob in the AC result; S2 lists the
+  record blobs directly as outputs instead, so the completeness check also
+  covers them. Same idea.
+
+## 3. What could make a replayed output differ from a clean build
+
+| # | Risk | Guard |
+|---|---|---|
+| R1 | AC entry visible before all its blobs are in the CAS (crash mid-push), or a blob evicted later: B replays a half set of outputs. | Push order blobs, then AC (S5); bb-storage completeness check on every `GetActionResult` (S2); B fetches **all** blobs of the record into its local CAS before writing any output; a fetch failure = run the action. Y2 kills the daemon mid-push. |
+| R2 | Corrupt or truncated transfer. | Every fetched blob is BLAKE3-checked before it enters the local CAS (S4). |
+| R3 | Poisoning: a host writes a wrong AC entry for a `key0`. B would replay it if the reads verify. | Client-side origin check only (S7, M6-C2). Single-user LAN today; signing or auth before anyone else can reach the cache. |
+| R4 | **Host facts A read but did not verify** (`policy.rs` drop lists: `/proc/cpuinfo`, `/proc/meminfo`, `osrelease`, cgroup limits, `/proc/mounts`) and facts read without a file (`uname()`, `sysinfo()`, `sched_getaffinity` = `nproc`). An output that depends on them replays A's version on B. Never exercised before M6, because A and B were the same machine. | Y6: a plain build on B diffed against B's replay. Any difference outside the known non-reproducible images is a bug in the drop lists. |
+| R5 | B's tree differs (other revision, local edits). | Every read verified on B against B's tree, Git OIDs as today. A miss, not a wrong hit. |
+| R6 | B mounts the checkout or `out/` at another path. | Paths are in `key0` and reads (C6, D6): misses only. B uses the same fixed path. |
+| R7 | Remote record from an older schema. | `SCHEMA_VERSION` is in `key0`; the AC namespace has its own version. |
+| R8 | A record pushed while its key0 is merged concurrently by another writer. | Lost record = miss (S2). One writer today. |
+
+Speed risk, not correctness: a fresh host fetches every replayed output over
+the LAN. If the link is 1 GbE (not measured yet), ~90 GB of outputs is about
+15 min of transfer at best. S6 phase 2 removes it if it dominates.
+
+## 4. Validation
+
+- **X4 (VM, overnight, carried from M5, local store only):** records at
+  revision A, `rfsd sync` to B, incremental `m droid` on FUSE with
+  `RFS_LAZY=1`. Checks from m5-design.md (dirty set = real checkout at the
+  same revision via `ninja -n -d explain`, 0 source writes by build
+  processes, `git status` clean after), plus hit rate and wall time vs a plain
+  build. Needs records made at an **older** revision than the build: if the
+  V4 store was recorded at r4 (to check on the VM), first record at r3
+  (~6 h), then sync to r4 and build. Does not need any M6 code, so it can run
+  while S1-S8 are built.
+- **Y0 (VM, minutes):** `rt` round trip from the build VM to `<cache-host>`
+  with BLAKE3; measure LAN throughput (ByteStream 64 MiB and many small blobs).
+- **Y1 (cloud + CI):** bb-storage (same image tag) as a CI service container.
+  Push and pull of the M0 test project: second store empty, 100% hits,
+  outputs bit-identical; evict a blob (delete from the remote by restarting
+  with a tiny CAS) and check B runs the action; corrupt blob rejected;
+  `origin=local` record ignored by a reader.
+- **Y2 (VM, ~1 h):** libbase recorded with push, local store wiped, replayed
+  from Buildbarn only: 100% hits, outputs = V2. `kill -9` of `rfs-remote`
+  mid-push, restart, flush: no AC entry without its blobs (R1).
+- **Y3 (VM):** `rfs-remote push --all` of the V4 store: time, bytes,
+  throughput, AC entries written.
+- **Y4 (machine B, full droid):** empty store, same fixed path, replay from
+  Buildbarn: hit rate, wall time (cold and second run), bytes fetched,
+  outputs = V4 except the known non-reproducible images. **Exit: machine B
+  replays a build recorded on A.**
+- **Y5 (provenance):** a reader ignores remote `origin=local` records; a
+  non-writer host pushes nothing. **Exit: provenance enforced (client-side,
+  M6-C2).**
+- **Y6 (machine B, plain build, ~5 h):** clean `m droid` on B with replayfs
+  off, diffed against B's Y4 replay (R4).
+- **Benchmark (exit):** full replay (Y4) and realistic incremental (X4 on A,
+  then the same revision on B from Buildbarn): hit rate and wall time each.
+
+Proposed M6 exit = Y1 + Y2 + Y4 + Y5 + benchmark (X4 + Y4) pass; Y6 shows no
+cross-host differences outside the known non-reproducible outputs.
+
+## 5. Questions for martin
+
+1. M6-C1: push records only from writer hosts (proposed), or from every host?
+2. M6-C4: can a second VM (clone of the build VM's OS) be B? If not, B1
+   (empty store, same VM) plus my-cluster as a partial B.
+3. M6-C3: r3 to r4 as the "week of sync"?
+4. Y6 (~5 h plain build on B): in or out of the exit?
