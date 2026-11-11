@@ -145,6 +145,35 @@ RFS_REMOTE=/run/rfs-remote.sock m droid
   concurrently, so the listing an action sees depends on timing (a miss,
   never a wrong hit).
 
+### X4' run 1 and the fixed image (11 Nov, D18)
+
+- **X4' scouting.** r3 is on the QPR1 line and r4 on QPR2 (r3 is not an
+  ancestor of r4 in 515 of 600 candidate projects), and no project has
+  first-parent commits in r3 + 7 days, so "r3 plus a week" does not exist.
+  martin chose instead A = r4 with the 36 non-toolchain projects that changed
+  after 2025-10-29 set back to their last commit before it (43 commits, same
+  clang and Rust), built r4 -> A on a reflink clone of V4's out/ with V4's
+  store. Sync r4 -> A: 125 s, 36 moved, all 36 match `ls-tree A`.
+- **Run 1, stopped at 73,333 of 223,514 edges** (martin): 37,078 local hits,
+  18,475 from Buildbarn (X4 D's r4 records), 17,797 misses, 0 remote errors
+  and no breaker trips (13e89ef). 17,214 misses name
+  `/lib/x86_64-linux-gnu/libz.so.1`: `zlib1g` was upgraded on the VM on
+  2026-11-09, after V4 recorded, and the prebuilt clang loads it. Correct
+  (misses, no wrong hits), but it hides the incremental. Ninja also found
+  `.ninja_log` reset ("build log version is too old") so every edge was
+  dirty; cause under investigation.
+- **D18: builds run in a fixed image.** `rfsd shell --rootfs <dir>
+  [--bind host:inside]...` pivots into a read-only Debian 13 root filesystem
+  (`tests/m6/rootfs/build-rootfs.sh`: base by digest, packages from one
+  snapshot.debian.org date, `packages.txt` extended by
+  `host-reads.sh` from the V4 records), detaches the host root, and mounts
+  only `/proc`, `/dev`, `/sys`, tmpfs `/tmp`, `/run`, `/rfs` and the named
+  binds. `tests/m6/rootfs-test.sh` (cloud, root): the same image at two host
+  paths shares records, a changed library in the image misses with its image
+  path, the image is read-only and the host root is gone. Next: build the
+  image on the VM, check the eBPF tracer reports image paths (libbase), then a
+  new r4 baseline record in the image and the A incremental.
+
 ## 2. Contradictions with the plan
 
 - **M6-C1 (plan 3.6 vs D16).** Plan 3.6: only CI-provenance records go to the
@@ -164,6 +193,10 @@ RFS_REMOTE=/run/rfs-remote.sock m droid
 - **M6-C4 (machine B).** The exit criterion needs a second machine. Proposed:
   a clone of the build VM's OS with an empty store (B2). An empty store on the
   same VM (B1) is a cheaper first step but cannot catch host differences (R4).
+- **M6-C5 (plan 3.5, D18).** Plan 3.5 hashes allowlisted out-of-tree files
+  "once per host". D18 runs every build in one fixed image instead, so those
+  files are the same on all hosts and a host package update no longer
+  invalidates the store.
 - Minor: plan 3.1 puts a "record list" blob in the AC result; S2 lists the
   record blobs directly as outputs instead, so the completeness check also
   covers them. Same idea.

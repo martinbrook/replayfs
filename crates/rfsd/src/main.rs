@@ -21,7 +21,8 @@ const USAGE: &str = "usage:
               [--log-out]           (also log changes under out/ to changes.jsonl)
               [--no-file-attr-cache] (upper file attrs with TTL 0, as M3)
               [--backing-cache N] (passthrough backings kept open, default 4096)
-  rfsd shell  --mnt <dir> [--out <dir>] [--src /rfs/src] [--cwd rel] -- cmd args...";
+  rfsd shell  --mnt <dir> [--out <dir>] [--src /rfs/src] [--cwd rel]
+              [--rootfs <image dir> [--bind host:inside]...] -- cmd args...";
 
 struct Args(Vec<String>);
 
@@ -328,7 +329,17 @@ fn main() -> Result<()> {
             );
         }
         "shell" => {
+            let rootfs = a.opt("--rootfs").map(PathBuf::from);
+            let mut binds = Vec::new();
+            while let Some(b) = a.opt("--bind") {
+                let (h, i) = b
+                    .split_once(':')
+                    .with_context(|| format!("--bind {b}: want host:inside"))?;
+                binds.push((PathBuf::from(h), PathBuf::from(i)));
+            }
             let o = shell::Options {
+                rootfs,
+                binds,
                 mnt: PathBuf::from(a.req("--mnt")?),
                 out: a.opt("--out").map(PathBuf::from),
                 src: PathBuf::from(a.opt("--src").unwrap_or_else(|| "/rfs/src".into())),

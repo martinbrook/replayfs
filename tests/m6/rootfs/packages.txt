@@ -1,0 +1,28 @@
+# Debian 13 packages for the fixed build image (M6 D18). Start: the AOSP
+# host list (source.android.com "Establish a build environment") minus what
+# AOSP 16 ships as prebuilts. Extended with the packages that own every
+# out-of-tree file the V4/X4 records read (tests/m6/rootfs/host-reads.sh).
+bash
+coreutils
+findutils
+grep
+sed
+gawk
+diffutils
+file
+procps
+util-linux
+git
+git-lfs
+python3
+zip
+unzip
+rsync
+curl
+ca-certificates
+fontconfig
+libncurses6
+libxml2-utils
+xsltproc
+zlib1g
+libc6-dev
