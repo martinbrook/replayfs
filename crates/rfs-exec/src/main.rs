@@ -191,6 +191,7 @@ struct Prof {
     remote_us: u64,
     remote_bytes: u64,
     remote: &'static str,
+    remote_err: String,
 }
 
 fn us(t: Instant) -> u64 {
@@ -223,6 +224,7 @@ impl Prof {
             "remote_us": self.remote_us,
             "remote_bytes": self.remote_bytes,
             "remote": self.remote,
+            "remote_err": self.remote_err,
         })
     }
 }
@@ -513,6 +515,7 @@ impl Ctx {
             }
             Err(e) => {
                 p.remote = "error";
+                p.remote_err = format!("{e:#}");
                 if self.verbose {
                     eprintln!("rfs-exec: shared cache: {e:#}");
                 }

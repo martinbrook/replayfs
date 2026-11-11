@@ -39,6 +39,8 @@ const DEFAULT_BATCH: u64 = 3 << 20;
 const CHUNK: usize = 1 << 20;
 /// Digests per FindMissingBlobs request.
 const FIND_CHUNK: usize = 10_000;
+/// HTTP/2 connections for blob transfers (see [`Remote::bulk`]).
+const BULK_CONNECTIONS: usize = 4;
 const UNARY_TIMEOUT: Duration = Duration::from_secs(60);
 /// A stream that makes no progress for this long fails.
 const STREAM_IDLE: Duration = Duration::from_secs(120);
@@ -63,7 +65,15 @@ pub fn empty_digest() -> Digest {
 
 #[derive(Clone)]
 pub struct Remote {
+    /// Small RPCs (AC, FindMissingBlobs, Capabilities).
     ch: Channel,
+    /// Blob transfers (batch reads/writes, ByteStream) on their own HTTP/2
+    /// connections. On one shared connection a large ByteStream read that is
+    /// consumed slowly (the writer is disk-capped) fills the connection-level
+    /// flow-control window and stalls every other RPC behind it (M6 Y4: AC
+    /// lookups timing out after ~30 s while big blobs downloaded).
+    bulk: Vec<Channel>,
+    next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     instance: String,
     batch: u64,
 }
@@ -88,17 +98,21 @@ impl Remote {
             Some(rest) => format!("http://{rest}"),
             None => endpoint.to_owned(),
         };
-        let ch = Endpoint::from_shared(uri)
+        let ep = Endpoint::from_shared(uri)
             .context("bad endpoint")?
             .connect_timeout(Duration::from_secs(5))
             .tcp_nodelay(true)
             // Large ByteStream uploads stall on the 64 KiB HTTP/2 default window.
             .initial_stream_window_size(Some(16 << 20))
             .initial_connection_window_size(Some(64 << 20))
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .connect_lazy();
+            .http2_keep_alive_interval(Duration::from_secs(30));
+        // Each connect_lazy() is its own connection.
+        let ch = ep.connect_lazy();
+        let bulk = (0..BULK_CONNECTIONS).map(|_| ep.connect_lazy()).collect();
         Ok(Remote {
             ch,
+            bulk,
+            next: Default::default(),
             instance: instance.to_owned(),
             batch: DEFAULT_BATCH,
         })
@@ -135,8 +149,21 @@ impl Remote {
         ))
     }
 
+    fn bulk_ch(&self) -> Channel {
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.bulk[i % self.bulk.len()].clone()
+    }
+
     fn cas(&self) -> ContentAddressableStorageClient<Channel> {
-        ContentAddressableStorageClient::new(self.ch.clone())
+        self.cas_on(self.ch.clone())
+    }
+
+    fn cas_bulk(&self) -> ContentAddressableStorageClient<Channel> {
+        self.cas_on(self.bulk_ch())
+    }
+
+    fn cas_on(&self, ch: Channel) -> ContentAddressableStorageClient<Channel> {
+        ContentAddressableStorageClient::new(ch)
             .max_decoding_message_size(MAX_MSG)
             .max_encoding_message_size(MAX_MSG)
     }
@@ -148,7 +175,7 @@ impl Remote {
     }
 
     fn bs(&self) -> ByteStreamClient<Channel> {
-        ByteStreamClient::new(self.ch.clone())
+        ByteStreamClient::new(self.bulk_ch())
             .max_decoding_message_size(MAX_MSG)
             .max_encoding_message_size(MAX_MSG)
     }
@@ -249,7 +276,7 @@ impl Remote {
     async fn batch_update(&self, reqs: Vec<UpdateReq>) -> Result<()> {
         let r = unary(
             "BatchUpdateBlobs",
-            self.cas().batch_update_blobs(BatchUpdateBlobsRequest {
+            self.cas_bulk().batch_update_blobs(BatchUpdateBlobsRequest {
                 instance_name: self.instance.clone(),
                 requests: reqs,
                 digest_function: BLAKE3,
@@ -342,7 +369,7 @@ impl Remote {
             }
             let r = unary(
                 "BatchReadBlobs",
-                self.cas().batch_read_blobs(BatchReadBlobsRequest {
+                self.cas_bulk().batch_read_blobs(BatchReadBlobsRequest {
                     instance_name: self.instance.clone(),
                     digests: blobs[i..j].iter().map(|(d, s)| rdigest(d, *s)).collect(),
                     digest_function: BLAKE3,

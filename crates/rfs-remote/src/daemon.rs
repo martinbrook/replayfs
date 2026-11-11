@@ -172,7 +172,13 @@ async fn op(st: &State, req: &Value) -> Result<Value> {
     if remote_op && st.down_until.lock().unwrap().is_some_and(|t| Instant::now() < t) {
         bail!("cache unreachable (failing fast)");
     }
+    let t = Instant::now();
     let r = op_inner(st, o, req).await;
+    if let Err(e) = &r {
+        eprintln!("rfs-remote: {o} failed after {:.1} s: {e:#}", t.elapsed().as_secs_f64());
+    } else if t.elapsed() > Duration::from_secs(10) {
+        eprintln!("rfs-remote: {o} took {:.1} s", t.elapsed().as_secs_f64());
+    }
     if let Err(e) = &r {
         if remote_op && unreachable(e) {
             *st.down_until.lock().unwrap() = Some(Instant::now() + DOWN_FOR);
