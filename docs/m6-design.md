@@ -102,6 +102,49 @@ RFS_REMOTE=/run/rfs-remote.sock m droid
   SHAs = the r4 tags) and the VM's client is at r4. X4 therefore needs a new
   record run at r3 before the incremental build at r4.
 
+### X4 and Y4 on the build VM (10-11 Nov, standing IO cap)
+
+- **X4 record at r3 with push (passed).** New empty store, r3 checkout (1,000
+  projects) at the fixed mount path, `RFS_TRACER=ebpf RFS_LAZY=1
+  RFS_REMOTE_PUSH=1`. Ninja 26,125 s for 209,550 edges (V4 uncapped: 21,052 s);
+  209,539 misses, 11 uncacheable, 0 failed (99.99% cacheable). Pushed live
+  during the build: 209,539 records, 1,025,300 blobs, 91.15 GB, 0 errors; the
+  final flush had nothing left. Local store 87 GB; with out/ in the rfsd upper
+  the run used 198 GB. 0 source-tree writes by the build.
+  Found: `rfsd import` silently dropped 7 r3-only projects that the r4
+  client's `project.list` lacks (Soong then failed on `prebuilts/vndk/v30`);
+  it now reports them (5701eb8).
+- **X4 r3 to r4 is not an incremental build.** `rfsd sync` 320 s (676 moved),
+  but r4 is the QPR2 release: default clang `clang-r547379` to
+  `clang-r563880c` and rust 1.84.1 to 1.88.0, so `ninja -n -d explain` marks
+  216,603 of 216,603 edges dirty (a real checkout would rebuild the same).
+  Stopped at 44,031 edges: 9.06% hits, 40,040 misses. Every AOSP 16 tag after
+  r3 changes the compiler (r1-r3 share `clang-r547379`). martin chose a
+  replacement (X4'): r3 plus about a week of real r3-to-r4 commits in projects
+  outside the toolchain, built incrementally on the X4 out/.
+- **Y4 B1 (passed): empty store, same VM, Buildbarn only.** Same r3 checkout,
+  fresh upper, empty store, reader daemon with `--accept ci`.
+
+  | | cold | warm (local store) |
+  |---|---|---|
+  | Ninja wall | 5,350 s (+ Soong 492 s) | 1,312 s |
+  | hits | 208,138 (99.33%), all from the cache | 208,481 (99.49%) |
+  | misses | 1,272 lookup errors + 129 | 790 |
+  | fetched | 76.15 GB | 0 |
+  | output diffs vs X4 record | 66 | 66 |
+
+  All 66 diffs are outputs of actions that ran locally (images, build.prop,
+  vbmeta, openwrt rootfs: they embed build time); **0 wrong hits.** The 1,272
+  cold errors are lookups that failed after about 30.5 s while the daemon
+  downloaded large blobs; those actions ran locally. Cause not proven (the
+  client's socket timeout is 60 s); guess: AC lookups queued behind slow,
+  disk-capped ByteStream reads on the single HTTP/2 connection. faff932 moves
+  blob transfers to 4 separate connections and logs every failed or slow op.
+  732 of the warm misses are `cc` actions whose recorded listing of
+  `out/soong/ndk/sysroot/usr/lib` differs: other actions fill that directory
+  concurrently, so the listing an action sees depends on timing (a miss,
+  never a wrong hit).
+
 ## 2. Contradictions with the plan
 
 - **M6-C1 (plan 3.6 vs D16).** Plan 3.6: only CI-provenance records go to the

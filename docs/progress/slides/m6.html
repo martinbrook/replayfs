@@ -1,0 +1,15 @@
+<section id="m6" data-transition="fade" style="background:#14213D;color:#F4F1EA;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<h2 style="font-size:72px;font-weight:700;line-height:1.1">M6 so far: replay from Buildbarn</h2>
+<table style="font-size:26px;color:#F4F1EA">
+<tr style="background:#24345A"><th style="width:42%;text-align:left">Test</th><th style="width:22%;text-align:left">Measured</th><th style="width:22%;text-align:left">Compare</th><th style="width:14%;text-align:left">Status</th></tr>
+<tr><td>Y0 VM ↔ cache PC, large blobs</td><td>107–115 MB/s</td><td>gigabit line rate</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Y1 CMake project, empty store, real bb-storage</td><td>9/9 from cache</td><td>bit-identical</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>X4 record full droid at r3, pushing live</td><td>26,125 s, 91 GB up</td><td>209,539 records, 0 push errors</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Y4 empty store, cold, Buildbarn only</td><td>5,350 s, 76 GB in</td><td>99.33% hits, 0 wrong</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Y4 same store, warm</td><td>1,312 s</td><td>99.49% hits, 0 wrong</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>X4 r3 → r4 incremental</td><td>216,603 / 216,603 dirty</td><td>r4 changes clang + rust</td><td style="color:#F2B66D">Re-planned</td></tr>
+</table>
+<p style="font-size:26px;line-height:1.4;color:#BFC8D9;width:1660px">The local store stays the first tier; every record and blob also goes to Buildbarn (D16). Readers check every input themselves and every blob's BLAKE3 before writing output.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">AOSP 16 android-16.0.0_r3, build VM under the standing IO cap, one bb-storage node on the LAN. Measured 10–11 Nov. "Machine B" is the same VM with an empty store (B1); the laptop comes later.</p>
+<aside>Cold-run misses: 1,272 lookups timed out after about 30 s while big blobs downloaded, so those actions ran locally (fix pushed, unverified). Warm misses: 732 cc actions read the ndk sysroot listing while other actions still fill it (misses only). All 66 output diffs are from locally run image/build.prop actions that embed build time. Incremental benchmark moves to r3 plus a week of real upstream commits outside the toolchain.</aside>
+</section>
