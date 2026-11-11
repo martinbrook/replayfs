@@ -39,6 +39,9 @@ pub struct PushStats {
     pub blobs_uploaded: u64,
     pub bytes_uploaded: u64,
     pub errors: u64,
+    /// Keys whose newest record alone is over [`ac::AC_MAX_BYTES`]: not
+    /// published (local only), and dropped from the spool so they don't retry.
+    pub too_big: u64,
 }
 
 impl PushStats {
@@ -49,11 +52,12 @@ impl PushStats {
         self.blobs_uploaded += o.blobs_uploaded;
         self.bytes_uploaded += o.bytes_uploaded;
         self.errors += o.errors;
+        self.too_big += o.too_big;
     }
 
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({"keys": self.keys, "records": self.records, "skipped": self.skipped,
-            "blobs_uploaded": self.blobs_uploaded, "bytes_uploaded": self.bytes_uploaded, "errors": self.errors})
+            "blobs_uploaded": self.blobs_uploaded, "bytes_uploaded": self.bytes_uploaded, "errors": self.errors, "too_big": self.too_big})
     }
 }
 
@@ -148,8 +152,22 @@ pub async fn push_key(remote: &Remote, store: &Store, key0: &Digest, opts: &Push
         .await?
         .map(|r| ac::decode(&r))
         .unwrap_or_default();
-    st.records += recs.iter().filter(|r| !existing.iter().any(|e| e.id == r.id)).count() as u64;
-    let merged = ac::merge(recs, existing);
+    let ours: Vec<String> = recs.iter().map(|r| r.id.clone()).collect();
+    let merged = ac::fit(ac::merge(recs, existing.clone()), ac::AC_MAX_BYTES);
+    if !merged.iter().any(|r| ours.contains(&r.id)) {
+        // Too big even alone (or only older ones fit): nothing new to publish.
+        eprintln!(
+            "rfs-remote: {}: entry over {} bytes, not published",
+            key0.to_hex(),
+            ac::AC_MAX_BYTES
+        );
+        st.too_big += 1;
+        return Ok(st);
+    }
+    st.records += merged
+        .iter()
+        .filter(|r| ours.contains(&r.id) && !existing.iter().any(|e| e.id == r.id))
+        .count() as u64;
     remote.update_ac(&key.digest, ac::encode(&merged)).await?;
     Ok(st)
 }

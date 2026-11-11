@@ -117,6 +117,23 @@ pub fn merge(mut a: Vec<RemoteRecord>, b: Vec<RemoteRecord>) -> Vec<RemoteRecord
     a
 }
 
+/// Largest encoded ActionResult we publish: bb-storage's gRPC server
+/// rejects requests over its default 4 MiB receive limit (r4 baseline,
+/// 2026-11-11: 524 entries of ~4.6 MB, all from merging new records with
+/// older ones under the same key0); keep 64 KiB for the request around it.
+pub const AC_MAX_BYTES: usize = (4 << 20) - (64 << 10);
+
+/// Drop the oldest records (`recs` is newest first, as [`merge`] returns)
+/// until the entry fits in `limit` bytes. Empty if even the newest record
+/// alone doesn't fit. Dropped records only cost misses on other hosts.
+pub fn fit(mut recs: Vec<RemoteRecord>, limit: usize) -> Vec<RemoteRecord> {
+    use prost::Message;
+    while !recs.is_empty() && encode(&recs).encoded_len() > limit {
+        recs.pop();
+    }
+    recs
+}
+
 pub fn encode(recs: &[RemoteRecord]) -> ActionResult {
     let mut files = Vec::new();
     for r in recs {
@@ -167,6 +184,26 @@ mod tests {
         assert_eq!(m[0].created, 11);
         // Merging the same record twice keeps one copy.
         assert_eq!(merge(a.clone(), a.clone()), a);
+    }
+
+    #[test]
+    fn fit_drops_oldest_first() {
+        use prost::Message;
+        let mk = |c: u64, n: usize| RemoteRecord {
+            created: c,
+            id: Digest::of(&c.to_le_bytes()).to_hex(),
+            blob: (Digest::of(b"r"), 1),
+            blobs: (0..n)
+                .map(|i| (Digest::of(&(c * 1_000_000 + i as u64).to_le_bytes()), 1))
+                .collect(),
+        };
+        let recs = vec![mk(3, 100), mk(2, 100), mk(1, 100)];
+        let one = encode(&recs[..1]).encoded_len();
+        let two = encode(&recs[..2]).encoded_len();
+        let f = fit(recs.clone(), two);
+        assert_eq!(f.iter().map(|r| r.created).collect::<Vec<_>>(), vec![3, 2]);
+        assert_eq!(fit(recs.clone(), one).len(), 1);
+        assert!(fit(recs, one - 1).is_empty());
     }
 
     #[test]
