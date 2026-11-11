@@ -149,6 +149,17 @@ impl Remote {
         ))
     }
 
+    /// Is the cache answering at all? GetCapabilities with a short timeout,
+    /// for the daemon's circuit breaker: one slow op must not mark a live
+    /// cache as down.
+    pub async fn probe(&self, within: Duration) -> bool {
+        let mut c = CapabilitiesClient::new(self.ch.clone());
+        let f = c.get_capabilities(GetCapabilitiesRequest {
+            instance_name: self.instance.clone(),
+        });
+        matches!(tokio::time::timeout(within, f).await, Ok(Ok(_)))
+    }
+
     fn bulk_ch(&self) -> Channel {
         let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.bulk[i % self.bulk.len()].clone()

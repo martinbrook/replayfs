@@ -49,10 +49,13 @@ struct State {
     /// until this time, so a build with the cache host down doesn't wait a
     /// connect timeout per action.
     down_until: std::sync::Mutex<Option<Instant>>,
+    probing: Mutex<()>,
 }
 
 /// How long lookups fail fast after the cache was unreachable.
 const DOWN_FOR: Duration = Duration::from_secs(15);
+/// How long the breaker's probe may take before the cache counts as down.
+const PROBE_WITHIN: Duration = Duration::from_secs(5);
 
 fn unreachable(e: &anyhow::Error) -> bool {
     let m = format!("{e:#}").to_lowercase();
@@ -118,6 +121,7 @@ pub async fn serve(cfg: Config) -> Result<()> {
         jobs: cfg.jobs,
         drain: Mutex::new(PushStats::default()),
         down_until: std::sync::Mutex::new(None),
+        probing: Mutex::new(()),
     });
     if st.push_store.is_some() {
         let st2 = st.clone();
@@ -180,8 +184,20 @@ async fn op(st: &State, req: &Value) -> Result<Value> {
         eprintln!("rfs-remote: {o} took {:.1} s", t.elapsed().as_secs_f64());
     }
     if let Err(e) = &r {
+        // Trip only when the cache doesn't answer a probe either: a lookup
+        // that timed out behind big transfers on a live cache is one miss,
+        // not a reason to turn the next 15 s of lookups into misses (Y4 cold
+        // had 1,063 such breaker misses). One probe at a time.
         if remote_op && unreachable(e) {
-            *st.down_until.lock().unwrap() = Some(Instant::now() + DOWN_FOR);
+            if let Ok(_g) = st.probing.try_lock() {
+                if !st.remote.probe(PROBE_WITHIN).await {
+                    eprintln!(
+                        "rfs-remote: cache probe failed; failing fast for {} s",
+                        DOWN_FOR.as_secs()
+                    );
+                    *st.down_until.lock().unwrap() = Some(Instant::now() + DOWN_FOR);
+                }
+            }
         }
     }
     r
