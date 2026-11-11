@@ -18,7 +18,8 @@
 //! 2026-11-09 zlib upgrade) no longer changes the inputs of every action.
 //! The image is bound read-only at `/`; `/proc`, `/dev` and `/sys` come from
 //! the host; `/tmp` and `/run` are fresh tmpfs; `/rfs` is a tmpfs holding the
-//! checkout (`/rfs/src`), `out/` and every `--bind host:inside` (inside must
+//! checkout (`/rfs/src`), an empty `$HOME` (`/rfs/home`, owned by the build
+//! user; `LANG=C.UTF-8`, `LC_ALL` unset), `out/` and every `--bind host:inside` (inside must
 //! be under `/rfs`, `/run` or `/tmp`, so binds never add entries to the
 //! image's own directories). The old root is detached after `pivot_root`, so
 //! the eBPF tracer's walk to the namespace root yields image paths, the same
@@ -125,6 +126,11 @@ fn enter_rootfs(o: &Options, r: &Path) -> Result<()> {
     mount_fs("tmpfs", &r.join("tmp"), libc::MS_NOSUID | libc::MS_NODEV, "mode=1777")?;
     mount_fs("tmpfs", &r.join("run"), libc::MS_NOSUID | libc::MS_NODEV, "mode=755")?;
     mount_fs("tmpfs", &r.join("rfs"), libc::MS_NOSUID | libc::MS_NODEV, "mode=755")?;
+    // A fresh, empty $HOME the build user owns: actions probe dotfiles
+    // there (~/.rustfmt.toml, ...), so it must not be the host's home.
+    let home = r.join("rfs/home");
+    std::fs::create_dir_all(&home)?;
+    std::os::unix::fs::chown(&home, Some(o.uid), Some(o.gid))?;
     let src = under(&r, &o.src)?;
     std::fs::create_dir_all(&src)?;
     bind(&o.mnt, &src)?;
@@ -245,6 +251,10 @@ fn exec(o: &Options) -> Result<()> {
     cmd.args(&o.cmd[1..])
         .current_dir(o.src.join(&o.cwd))
         .env("PWD", o.src.join(&o.cwd));
+    if o.rootfs.is_some() {
+        // Host locale and home don't exist in the image.
+        cmd.env("HOME", "/rfs/home").env("LANG", "C.UTF-8").env_remove("LC_ALL");
+    }
     let (uid, gid, user) = (o.uid, o.gid, o.user.clone());
     unsafe {
         cmd.pre_exec(move || {

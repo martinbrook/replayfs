@@ -26,3 +26,12 @@ libxml2-utils
 xsltproc
 zlib1g
 libc6-dev
+# from host-reads.sh on the V4 store (2026-11-11): files actions read
+dash
+locales
+tzdata
+openssl
+libgmp10
+# Deliberately NOT included: gcc-14 / libgcc-*-dev (clang only probes
+# /usr/lib/gcc/x86_64-linux-gnu/*/crtbegin.o; AOSP passes its own GCC
+# toolchain, so they must stay absent), cuda/rocm (absent probes).
