@@ -29,6 +29,9 @@ jobs:
       - run: sudo -E env "PATH=$PATH" tests/m3/v1-test.sh
       # M5: Git integration (generated index, fsmonitor hook, rfsd sync).
       - run: sudo -E env "PATH=$PATH" tests/m5/x1-test.sh
+      # M6 D18: builds inside a fixed image (ptrace, then eBPF via rfs-traced).
+      - run: sudo -E env "PATH=$PATH" tests/m6/rootfs-test.sh
+      - run: sudo -E env "PATH=$PATH" RFS_TRACER=ebpf RFS_TRACED=/tmp/rfs-traced.sock tests/m6/rootfs-test.sh
       # M6: shared cache. Y1 on the in-memory fake, then against a real
       # bb-storage (same image as docs/buildbarn.md).
       - run: tests/m6/y1-test.sh

@@ -42,11 +42,17 @@ printf '\0' >> "$WORK/imgC/$LIBC"   # trailing byte: still loads, new hash
 
 CO=$WORK/checkout; mkdir -p "$CO/out"; echo hello > "$CO/in.txt"
 STORE=$WORK/store; mkdir -p "$STORE"
+# RFS_TRACER=ebpf RFS_TRACED=<rfs-traced socket>: the eBPF tracer, whose
+# path walk must stop at the image root (old root detached).
+TRACER=${RFS_TRACER:-ptrace}
+TB=(); TENV=
+if [ -n "${RFS_TRACED:-}" ]; then TB=(--bind "$RFS_TRACED:/run/rfs-traced.sock"); TENV="RFS_TRACED=/run/rfs-traced.sock"; fi
+echo "tracer: $TRACER"
 run() { # image -- cmd...
   local img=$1; shift
   "$BIN/rfsd" shell --mnt "$CO" --rootfs "$img" \
-    --bind "$BIN:/rfs/bin" --bind "$STORE:/rfs/store" -- \
-    /bin/sh -c 'export RFS_STORE=/rfs/store RFS_ROOT=/rfs/src RFS_TRACER=ptrace; exec "$@"' sh "$@"
+    --bind "$BIN:/rfs/bin" --bind "$STORE:/rfs/store" "${TB[@]}" -- \
+    /bin/sh -c "export RFS_STORE=/rfs/store RFS_ROOT=/rfs/src RFS_TRACER=$TRACER $TENV; exec \"\$@\"" sh "$@"
 }
 act() { rm -f "$CO/out/o.txt"; run "$1" /rfs/bin/rfs-exec --out out/o.txt -- /bin/sh -c 'cat in.txt > out/o.txt'; }
 last() { tail -1 "$STORE/log/exec.jsonl"; }
