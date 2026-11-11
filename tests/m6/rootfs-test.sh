@@ -50,7 +50,7 @@ if [ -n "${RFS_TRACED:-}" ]; then TB=(--bind "$RFS_TRACED:/run/rfs-traced.sock")
 echo "tracer: $TRACER"
 run() { # image -- cmd...
   local img=$1; shift
-  "$BIN/rfsd" shell --mnt "$CO" --rootfs "$img" \
+  "$BIN/rfsd" shell --uid 0 --gid 0 --mnt "$CO" --rootfs "$img" \
     --bind "$BIN:/rfs/bin" --bind "$STORE:/rfs/store" "${TB[@]}" -- \
     /bin/sh -c "export RFS_STORE=/rfs/store RFS_ROOT=/rfs/src RFS_TRACER=$TRACER $TENV; exec \"\$@\"" sh "$@"
 }
@@ -86,7 +86,7 @@ run "$WORK/imgA" /bin/sh -c '[ ! -e /rfs/.oldroot ] && [ ! -e '"$WORK"' ] && [ -
 pass "image read-only, old root detached, host dirs hidden"
 
 echo "== 5. bind targets"
-"$BIN/rfsd" shell --mnt "$CO" --rootfs "$WORK/imgA" --bind "$STORE:/etc/store" -- /bin/sh -c true 2>/dev/null \
+"$BIN/rfsd" shell --uid 0 --gid 0 --mnt "$CO" --rootfs "$WORK/imgA" --bind "$STORE:/etc/store" -- /bin/sh -c true 2>/dev/null \
   && fail "bind into the image accepted"
 pass "--bind into the image refused"
 echo "PASS: M6 rootfs"
