@@ -34,6 +34,9 @@ pub struct Config {
     pub push: PushOpts,
     pub fetch: FetchOpts,
     pub jobs: usize,
+    /// `(inside, host)` prefixes: a client in `rfsd shell --rootfs` names
+    /// its store by the path it sees (D18), the daemon opens the host path.
+    pub store_map: Vec<(PathBuf, PathBuf)>,
 }
 
 struct State {
@@ -43,6 +46,7 @@ struct State {
     push: PushOpts,
     fetch: FetchOpts,
     jobs: usize,
+    store_map: Vec<(PathBuf, PathBuf)>,
     /// One drain at a time; totals since start.
     drain: Mutex<PushStats>,
     /// Circuit breaker: after the cache was unreachable, lookups fail fast
@@ -62,12 +66,22 @@ fn unreachable(e: &anyhow::Error) -> bool {
     m.contains("unavailable") || m.contains("timed out") || m.contains("deadline") || m.contains("transport")
 }
 
+/// The host path for a store path a client sent; longest prefix wins.
+fn map_store(map: &[(PathBuf, PathBuf)], p: PathBuf) -> PathBuf {
+    map.iter()
+        .filter(|(i, _)| p.starts_with(i))
+        .max_by_key(|(i, _)| i.components().count())
+        .map(|(i, h)| h.join(p.strip_prefix(i).unwrap()))
+        .unwrap_or(p)
+}
+
 impl State {
     fn store(&self, p: &str) -> Result<Store> {
         let p = PathBuf::from(p);
         if !p.is_absolute() {
             bail!("store path must be absolute");
         }
+        let p = map_store(&self.store_map, p);
         let mut m = self.stores.lock().unwrap();
         if let Some(s) = m.get(&p) {
             return Ok(s.clone());
@@ -119,6 +133,7 @@ pub async fn serve(cfg: Config) -> Result<()> {
         push: cfg.push,
         fetch: cfg.fetch,
         jobs: cfg.jobs,
+        store_map: cfg.store_map,
         drain: Mutex::new(PushStats::default()),
         down_until: std::sync::Mutex::new(None),
         probing: Mutex::new(()),
@@ -245,4 +260,24 @@ async fn op_inner(st: &State, o: &str, req: &Value) -> Result<Value> {
 /// For tests and the CLI: the socket path is usable.
 pub fn socket_ready(p: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(p).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_map_longest_prefix() {
+        let m = vec![
+            (PathBuf::from("/rfs/work"), PathBuf::from("/srv/a")),
+            (PathBuf::from("/rfs/work/store"), PathBuf::from("/srv/b/store")),
+        ];
+        assert_eq!(map_store(&m, "/rfs/work/store".into()), PathBuf::from("/srv/b/store"));
+        assert_eq!(
+            map_store(&m, "/rfs/work/x/store".into()),
+            PathBuf::from("/srv/a/x/store")
+        );
+        assert_eq!(map_store(&m, "/rfs/workx".into()), PathBuf::from("/rfs/workx"));
+        assert_eq!(map_store(&m, "/other".into()), PathBuf::from("/other"));
+    }
 }

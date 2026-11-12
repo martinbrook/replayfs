@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! rfs-remote serve --socket S --endpoint E [--push-store DIR] [--accept ci,...] [--instance I] [--jobs N]
+//!                  [--store-map INSIDE=HOST]...   (store paths rfs-exec sends from inside `rfsd shell --rootfs`)
 //! rfs-remote flush --socket S                  # wait until the daemon's push spool is empty
 //! rfs-remote push-all --endpoint E --store DIR [--origin-override ci] [--jobs N]
 //! rfs-remote drain --endpoint E --store DIR    # push the spool once, without a daemon
@@ -29,6 +30,7 @@ struct Opts {
     store: Option<PathBuf>,
     push_store: Option<PathBuf>,
     accept: Vec<String>,
+    store_map: Vec<(PathBuf, PathBuf)>,
     origin_override: Option<String>,
     jobs: usize,
     listen: Option<String>,
@@ -42,6 +44,7 @@ fn parse(args: &[String]) -> Result<Opts> {
         store: None,
         push_store: None,
         accept: vec!["ci".into()],
+        store_map: Vec::new(),
         origin_override: None,
         jobs: 32,
         listen: None,
@@ -55,6 +58,13 @@ fn parse(args: &[String]) -> Result<Opts> {
             "--instance" => o.instance = v()?,
             "--store" => o.store = Some(v()?.into()),
             "--push-store" => o.push_store = Some(v()?.into()),
+            "--store-map" => {
+                let m = v()?;
+                let (i, h) = m
+                    .split_once('=')
+                    .with_context(|| format!("--store-map {m}: want INSIDE=HOST"))?;
+                o.store_map.push((i.into(), h.into()));
+            }
             "--accept" => o.accept = v()?.split(',').map(str::to_owned).collect(),
             "--origin-override" => o.origin_override = Some(v()?),
             "--jobs" => o.jobs = v()?.parse()?,
@@ -103,6 +113,7 @@ async fn run() -> Result<()> {
                     accept: o.accept.clone(),
                 },
                 jobs: o.jobs,
+                store_map: o.store_map.clone(),
             })
             .await
         }

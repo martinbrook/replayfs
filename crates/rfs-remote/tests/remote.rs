@@ -242,6 +242,7 @@ async fn daemon_over_the_socket() {
         push: PushOpts::default(),
         fetch: FetchOpts::default(),
         jobs: 4,
+        store_map: Vec::new(),
     };
     tokio::spawn(rfs_remote::daemon::serve(cfg));
     for _ in 0..100 {
