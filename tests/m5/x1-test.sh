@@ -312,4 +312,36 @@ mount_rfsd "$WORK/index3"
 git -C "$MNT/proj" log --oneline -1 >/dev/null || fail "log after sync (shallow list refreshed?)"
 pass "blobless depth-1 store: clean status, log, on-demand blob, commit; fetch of $((S1 - S0)) bytes (commits+trees) then sync"
 unmount
+
+echo "== 7. no client on this host (M6 B2): reads go through the checkout's gitdirs"
+# The "server" moves elsewhere and the client's gitdirs vanish, as on a host
+# that only has the index, the blobless store and a checkout. A fresh rfsd
+# store, so every byte read comes through Git.
+SRV=$WORK/server; mv "$C/.repo/projects" "$SRV"
+for g in "$WORK"/upper/.repo/projects/*.git "$WORK"/upper/.repo/projects/*/*.git "$WORK"/upper/.repo/projects/*/*/*.git; do
+  [ -d "$g" ] || continue
+  u=$(git --git-dir="$g" config remote.origin.url 2>/dev/null) || continue
+  git --git-dir="$g" config remote.origin.url "${u/$C\/.repo\/projects/$SRV}"
+done
+for o in "$OBJ"/*.git "$OBJ"/*/*.git "$OBJ"/*/*/*.git; do
+  [ -d "$o" ] || continue
+  u=$(git --git-dir="$o" config remote.origin.url 2>/dev/null) || continue
+  git --git-dir="$o" config remote.origin.url "${u/$C\/.repo\/projects/$SRV}"
+done
+"$RFSD" mount --index "$WORK/index3" --store "$WORK/store7" --upper "$WORK/upper" --mnt "$MNT" --uid 0 --gid 0 \
+  --threads 4 ${RFSD_ARGS:-} 2>>"$WORK/rfsd7.log" &
+PID=$!
+for _ in $(seq 100); do mountpoint -q "$MNT" && break; sleep 0.05; done
+grep -q 'read through the checkout' "$WORK/rfsd7.log" || fail "rfsd did not fall back to the checkout's gitdirs: $(cat "$WORK/rfsd7.log")"
+n=0
+while read -r mode type oid path; do
+  [ "$type" = blob ] || continue
+  [ "$mode" = 120000 ] && continue
+  cmp -s <(git --git-dir="$SRV/proj.git" cat-file blob "$oid") "$MNT/proj/$path" || fail "proj/$path differs without a client"
+  n=$((n + 1))
+done < <(git --git-dir="$SRV/proj.git" ls-tree -r "$H2")
+[ "$n" -gt 0 ] || fail "no files compared"
+unmount
+mv "$SRV" "$C/.repo/projects"
+pass "no client gitdirs: $n files of proj read through the checkout's blobless gitdir, identical"
 echo "PASS: M5 X1"
