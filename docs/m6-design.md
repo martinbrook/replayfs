@@ -174,6 +174,49 @@ RFS_REMOTE=/run/rfs-remote.sock m droid
   image on the VM, check the eBPF tracer reports image paths (libbase), then a
   new r4 baseline record in the image and the A incremental.
 
+### D18 runs on the build VM (11-12 Nov)
+
+- **Image:** Debian 13 from `debian:trixie` by digest plus snapshot
+  20261111T000000Z, 161 packages, 378 MB (`tests/m6/rootfs/lock.env`).
+  `host-reads.sh` on 20,000 V4 records: 356 distinct out-of-tree paths; the
+  packages that own them were added; gcc/libgcc-dev, cuda and similar stay
+  out because clang only probes them and must keep seeing them absent.
+  `rootfs-test.sh` passes on the VM with ptrace and eBPF.
+- **libbase in the image (eBPF, fresh store):** 5,278 actions recorded, 100%
+  cacheable, 324 s; clean replay 5,278/5,278 hits in 72 s, 5,348 outputs
+  identical; 0 records name a host path. (Both runs stopped 245 edges early
+  on the disk guard; no action failed.)
+- **r4 baseline in the image (push on):** 223,514 actions, 100.00% cacheable
+  (9 uncacheable: /dev/shm writes, nsjail boringssl, /proc/cmdline, trusty),
+  0 failed, Ninja 25,235 s under the IO cap (X4 B on the host: 26,125 s), wall
+  34,942 s; 223,505 records, 650,496 blobs, 79.4 GB pushed, final flush 0
+  errors. Store 92 GB, out/ 118 GB. The first writer daemon hit bb-storage's
+  4 MiB receive limit on one AC entry (merged with older records under the
+  same key0), fixed by `ac::fit` (dfbe15f): oldest records are dropped first,
+  an entry too big even alone is not published (counted as `too_big`; 0 here).
+- **`.ninja_log`:** soong_ui runs its own Ninja and writes `out/.ninja_log`
+  as v5; our Ninja (v7) then discards it and every edge looks dirty (the
+  X4' run 1 symptom). On the baseline's fresh out/ it doesn't matter; for an
+  incremental, keep the pre-Soong log (the run script restores it). This only
+  changes what Ninja schedules, never what rfs-exec replays.
+- **X4'' incremental (r4 -> A, 36 projects back two weeks, 43 commits), on a
+  reflink clone of the baseline's out/ and its store:** sync 178 s; Soong 444
+  s; Ninja dirty set 31,061 of 223,514 edges (13.9%); Ninja 4,867 s; 30,887
+  actions: 28,674 local hits (92.84%), 2,212 misses, 1 uncacheable. Misses
+  are the real downstream of the change: aapt2Link 567, CpWithBash 380, rustc
+  204, aapt2Compile 143 (mismatches on framework-res's package-res.apk,
+  dexpreopt boot.art, libbinder_ndk, the system image staging). 0 source
+  writes; push 0 errors. **Spot check:** 20 hit actions under the 36
+  projects rerun as plain commands in the image, 0 output differences (8
+  skipped: they need Ninja rspfiles that exist only during a build).
+- **Found:** (1) remote lookups from inside the image sent the store path as
+  seen there (`/rfs/work/store`) and the daemon failed to open it: all 2,213
+  were `remote=error` (misses). Fixed by `rfs-remote serve --store-map
+  INSIDE=HOST` (dfe3884). (2) `git` inside the image says "not a git
+  repository": the checkout's gitdirs name the host client's `.repo` path.
+  Builds don't need it; `git status` from the host is clean in all 36
+  projects. Open.
+
 ## 2. Contradictions with the plan
 
 - **M6-C1 (plan 3.6 vs D16).** Plan 3.6: only CI-provenance records go to the
