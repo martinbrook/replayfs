@@ -8,6 +8,7 @@
 //!   both sides compute observations with the same code.
 //! * [`hashcache`]: stat-keyed cache of file hashes, kept in [`hashindex`].
 //! * [`Store`]: ties the above together under one directory.
+//! * [`remote`]: client of the M6 `rfs-remote` daemon (shared cache).
 
 pub mod cas;
 pub mod digest;
@@ -15,6 +16,7 @@ pub mod hashcache;
 pub mod hashindex;
 pub mod observe;
 pub mod record;
+pub mod remote;
 mod store;
 
 /// Record file encoding, shared with `rfs-store-convert`.
@@ -24,4 +26,4 @@ pub mod store_files {
 
 pub use digest::Digest;
 pub use record::{ActionRecord, FileKind, Observation, Output, Provenance, Read, Write, SCHEMA_VERSION};
-pub use store::Store;
+pub use store::{Store, MAX_RECORDS_PER_KEY};

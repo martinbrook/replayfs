@@ -587,6 +587,9 @@ pub struct Summary {
     /// Files whose checkout differs from the blob (.gitattributes).
     pub converted: usize,
     pub skipped: usize,
+    /// Manifest projects left out because they are not in
+    /// `.repo/project.list` (group filter, or not synced by this client).
+    pub not_listed: usize,
     pub entries: usize,
     /// Projects whose listing came from the listing cache.
     pub cached: usize,
@@ -622,9 +625,24 @@ pub fn import(o: &Options) -> Result<Summary> {
     let mut projects = parse_manifest(&xml)?;
     // Only projects this client actually synced (groups); repo writes
     // .repo/project.list after a sync.
+    // A project the manifest names but the list lacks is reported, not
+    // silently dropped: importing an older manifest into a client synced to
+    // a newer one (M6 X4: r3 into an r4 client) loses projects removed since,
+    // and the build then fails far from the cause.
+    let mut not_listed = 0;
     if let Ok(list) = std::fs::read_to_string(o.top.join(".repo/project.list")) {
         let have: HashSet<&str> = list.lines().map(str::trim).collect();
-        projects.retain(|p| have.contains(p.path.as_str()));
+        let (keep, drop): (Vec<_>, Vec<_>) = projects.into_iter().partition(|p| have.contains(p.path.as_str()));
+        projects = keep;
+        not_listed = drop.len();
+        if not_listed > 0 {
+            let names: Vec<&str> = drop.iter().take(20).map(|p| p.path.as_str()).collect();
+            eprintln!(
+                "rfsd import: {not_listed} manifest projects not in .repo/project.list (group filter, or not synced by this client), left out: {}{}",
+                names.join(" "),
+                if not_listed > names.len() { " ..." } else { "" }
+            );
+        }
     }
     projects.sort_by(|a, b| a.path.cmp(&b.path));
     let mut skipped = 0;
@@ -766,6 +784,7 @@ pub fn import(o: &Options) -> Result<Summary> {
         projects: todo.len(),
         converted,
         skipped,
+        not_listed,
         entries: b.len(),
         cached: cached.into_inner(),
         kept,

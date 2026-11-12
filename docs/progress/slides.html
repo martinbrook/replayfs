@@ -60,10 +60,10 @@ ul,ol{padding-left:1.2em}
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">Git integration</h3>
 <p style="font-size:24px;line-height:1.35;color:#4A5568">git status 0.5 s in frameworks/base; sync r3 → r4 in 148 s, all 1,011 projects match the real client.</p>
 </div>
-<div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
-<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M6 · PLANNED</p>
+<div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px solid #C8781E;border-radius:16px">
+<p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#C8781E">M6 · IN PROGRESS</p>
 <h3 style="font-size:32px;font-weight:600;line-height:1.2">Shared cache</h3>
-<p style="font-size:24px;line-height:1.35;color:#4A5568">REAPI / Buildbarn instead of the local store.</p>
+<p style="font-size:24px;line-height:1.35;color:#4A5568">Buildbarn behind the local store. Empty store replays full droid from it: 99.33% hits, 0 wrong.</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:12px;padding:32px;border:2px dashed #9AA3B2;border-radius:16px">
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:24px;font-weight:600;color:#5B6577">M7 · PLANNED</p>
@@ -146,6 +146,24 @@ ul,ol{padding-left:1.2em}
 <p style="font-size:26px;line-height:1.4;color:#BFC8D9;width:1660px">Each checkout gets its own .repo client in the upper layer, sharing one blobless object store. rfsd writes the Git index and feeds fsmonitor from its change log.</p>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">AOSP 16 (android-16.0.0_r3 / r4), git 2.47, standing IO cap. Measured 9–10 Nov on the build VM. Closed as D15.</p>
 <aside>X4, an incremental m droid after a sync, moves to M6 as the start of the realistic-incremental benchmark. Sizes still come from a full mirror (M5-C2). The r3 import took 1,791 s under the IO cap with only a third of the projects in the listing cache.</aside>
+</section>
+
+<section id="m6" data-transition="fade" style="background:#14213D;color:#F4F1EA;font-family:'IBM Plex Sans', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:40px">
+<h2 style="font-size:72px;font-weight:700;line-height:1.1">M6 so far: replay from Buildbarn</h2>
+<table style="font-size:26px;color:#F4F1EA">
+<tr style="background:#24345A"><th style="width:42%;text-align:left">Test</th><th style="width:22%;text-align:left">Measured</th><th style="width:22%;text-align:left">Compare</th><th style="width:14%;text-align:left">Status</th></tr>
+<tr><td>Y0 VM ↔ cache PC, large blobs</td><td>107–115 MB/s</td><td>gigabit line rate</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Y1 CMake project, empty store, real bb-storage</td><td>9/9 from cache</td><td>bit-identical</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>X4 record full droid at r3, pushing live</td><td>26,125 s, 91 GB up</td><td>209,539 records, 0 push errors</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Y4 empty store, cold, Buildbarn only</td><td>5,350 s, 76 GB in</td><td>99.33% hits, 0 wrong</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Y4 same store, warm</td><td>1,312 s</td><td>99.49% hits, 0 wrong</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>libbase inside the fixed image (D18)</td><td>5,278 / 5,278 hits</td><td>outputs identical</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>r4 baseline record inside the image</td><td>25,235 s, 79 GB up</td><td>100.00% cacheable, 0 push errors</td><td style="color:#8EC1F0">Pass</td></tr>
+<tr><td>Incremental: 36 projects, 2 weeks of commits</td><td>4,867 s, 13.9% dirty</td><td>92.84% hits, 20/20 spot checks equal</td><td style="color:#8EC1F0">Pass</td></tr>
+</table>
+<p style="font-size:26px;line-height:1.4;color:#BFC8D9;width:1660px">Every record also goes to Buildbarn (D16); readers check every input and blob. Builds now run in one fixed Debian image (D18), so a host package update no longer invalidates the store.</p>
+<p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#BFC8D9">AOSP 16 android-16.0.0_r3, build VM under the standing IO cap, one bb-storage node on the LAN. Measured 10–12 Nov. "Machine B" is the same VM with an empty store (B1); the laptop comes later.</p>
+<aside>Cold-run misses: 1,272 lookups timed out after about 30 s while big blobs downloaded, so those actions ran locally (fix pushed, unverified). Warm misses: 732 cc actions read the ndk sysroot listing while other actions still fill it (misses only). All 66 output diffs are from locally run image/build.prop actions that embed build time. A host zlib security update on 9 Nov (unattended-upgrades) made every pre-update clang record miss; correct, but it led to D18. The incremental is r4 to r4 with 36 non-toolchain projects set back two weeks (43 commits): 31,061 of 223,514 edges dirty, 2,212 real misses (framework-res and everything downstream).</aside>
 </section>
 
 <script>

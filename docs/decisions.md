@@ -67,6 +67,40 @@ Every checkout is mounted at one fixed path inside its own mount namespace; reco
 
 **Replay-divergence risk:** none from the path itself. With root rewriting instead, an output embedding the root (debug info, depfiles, generated sources) that the placeholder misses would replay naming another checkout's path. Remaining risk: tools that resolve the namespace's real backing path (e.g. through `/proc/self/mountinfo`) would see per-checkout paths; the tracer already records such reads.
 
+<a id="d18"></a>
+
+## D18. Builds run in a fixed root filesystem image (contradicts plan 3.5's per-host allowlist)
+
+**Milestone:** M6 (pulled forward from M7 hardening). **Decided:** 2026-11-11 by martin.
+
+Found by X4': `zlib1g` was upgraded on the build VM on 2026-11-09, after V4 recorded. AOSP's prebuilt clang loads the host's `/lib/x86_64-linux-gnu/libz.so.1`, so every compile and link record made before that missed (17,214 of the first 17,797 misses). That was correct, a miss and never a wrong hit, but it means any host package update costs a full rebuild, and two hosts with different package versions never share records.
+
+Builds now run under `rfsd shell --rootfs <image>`: a Debian 13 root filesystem built once by `tests/m6/rootfs/build-rootfs.sh` (base pinned by digest, packages from one snapshot.debian.org date) and shared as one tarball, checked by its sha256. The image is mounted read-only at `/`, `pivot_root` detaches the host's root, and only `/proc`, `/dev`, `/sys`, fresh tmpfs at `/tmp`, `/run`, `/rfs`, and explicit `--bind host:inside` targets under `/rfs`, `/run` or `/tmp` come from outside. Plan 3.5 hashed allowlisted out-of-tree files "once per host"; with the image they are the same files on every host, so readers on other machines (B2) can hit records from the writer.
+
+Every record made before D18 names host userspace files and misses inside the image, so M6 needs a new full baseline record (X4' rerun).
+
+**Replay-divergence risk:** what still comes from the host: the kernel, `/proc`, `/sys`, `/dev` and the bound directories. Reads there are traced and checked as before (R4 stays covered by Y6 on the laptop). If the old root were not detached, eBPF path walks would return host paths for image files; that causes misses, not wrong hits, and `tests/m6/rootfs-test.sh` checks the detach. An image changed in place (written through its host directory) would be caught by the hash checks, also as misses.
+
+<a id="d17"></a>
+
+## D17. M6: design S1-S8 approved; B = empty store first, laptop later
+
+**Milestone:** M6. **Decided:** 2026-11-10 by martin.
+
+Approved [m6-design.md](m6-design.md) with these answers: (M6-C1) only writer hosts push, today the build VM, with `origin = "ci"`, and readers accept only `ci` records, so plan 3.6 and D16 both hold; (M6-C4) machine B is first an empty store on the build VM (B1), later martin's laptop as the fresh host (B2); (M6-C3) `android-16.0.0_r3` to `_r4` stands in for "about a week of `repo sync`"; Y6 (plain build on B diffed against B's replay) is part of the exit.
+
+**Replay-divergence risk:** B1 shares the host with A, so it cannot show host-fact differences (R4); those are checked only when Y4 and Y6 run on the laptop.
+
+<a id="d16"></a>
+
+## D16. Shared cache: local store stays tier 1, every record also goes to Buildbarn
+
+**Milestone:** M6. **Decided:** 2026-11-10 by martin. Closes the plan section 7 question "Buildbarn from day one vs. local store until M6".
+
+The local store stays as the first tier: lookups go local first, then Buildbarn. Every record and every blob it references (outputs, stdout, stderr) is also written to Buildbarn's CAS and AC, synchronously or by a background upload, so a fresh host with an empty local store can replay fully from Buildbarn. The local copy only speeds up repeat replays on the same machine and keeps builds working when the cache host is down. Design: [m6-design.md](m6-design.md) (S4, S5).
+
+**Replay-divergence risk:** an AC entry visible before all of its blobs are in the CAS would let another host replay a partial set of outputs. Guard: upload blobs first and the AC entry last, the AC's CAS completeness check, and a reader that fetches and BLAKE3-checks every blob of a record before writing any output (m6-design.md R1, R2). A background upload that has not finished yet only causes misses on other hosts.
+
 <a id="d15"></a>
 
 ## D15. M5 closed
@@ -251,6 +285,6 @@ Plan 3.1 says "**Later (M5):** map onto REAPI", but the milestone table puts Git
 
 ## Still open (plan section 7)
 
-- Buildbarn from day one vs. local store until M6. M0 uses the local store.
+- None. Buildbarn vs. local store was decided in D16 (local store as tier 1, everything also in Buildbarn).
 
 Plan section 0/4 says ~200k actions; AOSP 15 `sdk_car_x86_64` droid is 131k (see [m1.md](m1.md)).

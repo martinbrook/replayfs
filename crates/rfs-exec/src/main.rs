@@ -26,6 +26,8 @@
 //! | `RFS_TRACED`        | `rfs-traced` socket (default `/run/rfs-traced.sock` if present) |
 //! | `RFS_LAZY=1`        | M4: on an rfsd mount, replay outputs as lazy files (no data written; docs/m4-design.md) |
 //! | `RFS_SEED_HASHCACHE=0` | don't seed the hash cache with replayed outputs (on by default, decisions D7) |
+//! | `RFS_REMOTE`        | M6: `rfs-remote serve` socket; on a local miss, look the action up in the shared cache (docs/m6-design.md S4) |
+//! | `RFS_REMOTE_PUSH=1` | M6 writer host (D17): records get origin `ci` and are queued in `<store>/push/` for upload (S5, S7) |
 //!
 //! Each log line carries a `prof` object (M1+ replay profile): time and
 //! counts per phase, see [`Prof`].
@@ -50,6 +52,7 @@ use policy::{normalize, Class, Policy};
 use rfs_store::hashcache::{counters, wait_past, Counters};
 use rfs_store::observe::verify;
 use rfs_store::record::SCHEMA_VERSION;
+use rfs_store::remote::RemoteClient;
 use rfs_store::{ActionRecord, Digest, Output, Provenance, Read, Store, Write};
 use rfs_trace::{Exit, TaintKind, Trace};
 use serde_json::json;
@@ -184,6 +187,11 @@ struct Prof {
     handoff: u64,
     seed_us: u64,
     seeded: u64,
+    /// M6: shared-cache lookup + fetch time, bytes fetched, outcome.
+    remote_us: u64,
+    remote_bytes: u64,
+    remote: &'static str,
+    remote_err: String,
 }
 
 fn us(t: Instant) -> u64 {
@@ -213,6 +221,10 @@ impl Prof {
             "handoff": self.handoff,
             "seed_us": self.seed_us,
             "seeded": self.seeded,
+            "remote_us": self.remote_us,
+            "remote_bytes": self.remote_bytes,
+            "remote": self.remote,
+            "remote_err": self.remote_err,
         })
     }
 }
@@ -241,7 +253,15 @@ struct Ctx {
     t_main_unix: f64,
     out_dir: PathBuf,
     prof: RefCell<Prof>,
+    /// M6 shared cache (`RFS_REMOTE`).
+    remote: Option<RemoteClient>,
+    /// M6 writer host (`RFS_REMOTE_PUSH=1`).
+    push: bool,
 }
+
+/// A record whose reads all hold but some of whose blobs are not in the
+/// local CAS (M6: fetchable from the shared cache).
+type Candidate = (ActionRecord, Vec<Digest>);
 
 impl Ctx {
     fn new(args: Args, t_main: Instant) -> Result<Ctx> {
@@ -333,6 +353,8 @@ impl Ctx {
                 - t_main.elapsed().as_secs_f64(),
             out_dir,
             prof: RefCell::new(prof),
+            remote: RemoteClient::from_env(),
+            push: env_flag("RFS_REMOTE_PUSH"),
         })
     }
 
@@ -426,7 +448,13 @@ impl Ctx {
     }
 
     fn lookup(&self) -> (Option<ActionRecord>, Option<PathBuf>) {
+        let (hit, mismatch, _) = self.lookup_full();
+        (hit, mismatch)
+    }
+
+    fn lookup_full(&self) -> (Option<ActionRecord>, Option<PathBuf>, Option<Candidate>) {
         let mut first_mismatch = None;
+        let mut candidate = None;
         let t = Instant::now();
         let (recs, bytes) = self.store.records_sized(&self.key0);
         {
@@ -438,18 +466,94 @@ impl Ctx {
         for rec in recs {
             let written: BTreeSet<PathBuf> = rec.writes.iter().map(|w| w.path.clone()).collect();
             let bad = rec.reads.iter().find(|r| !self.verify_prof(r, &written));
-            let blobs_ok = rec.writes.iter().all(|w| match &w.out {
-                Output::File { blob, .. } => self.store.cas.contains(blob),
-                _ => true,
-            }) && self.store.cas.contains(&rec.stdout)
-                && self.store.cas.contains(&rec.stderr);
+            let mut missing: Vec<Digest> = rec
+                .writes
+                .iter()
+                .filter_map(|w| match &w.out {
+                    Output::File { blob, .. } => Some(*blob),
+                    _ => None,
+                })
+                .chain([rec.stdout, rec.stderr])
+                .filter(|d| !self.store.cas.contains(d))
+                .collect();
+            missing.sort();
+            missing.dedup();
             match bad {
-                None if blobs_ok => return (Some(rec), None),
-                None => first_mismatch = first_mismatch.or(Some(PathBuf::from("<missing blob>"))),
+                None if missing.is_empty() => return (Some(rec), None, None),
+                None => {
+                    first_mismatch = first_mismatch.or(Some(PathBuf::from("<missing blob>")));
+                    if candidate.is_none() {
+                        candidate = Some((rec, missing));
+                    }
+                }
                 Some(r) => first_mismatch = first_mismatch.or(Some(r.path.clone())),
             }
         }
-        (None, first_mismatch)
+        (None, first_mismatch, candidate)
+    }
+
+    /// M6 (docs/m6-design.md S4): after a local miss, fetch this key0's
+    /// records from the shared cache into the local store, verify their
+    /// reads here exactly like local records, and fetch the chosen record's
+    /// blobs (each BLAKE3-checked by the daemon) before anything is written.
+    /// Any failure is a miss.
+    fn lookup_remote(&self) -> Option<ActionRecord> {
+        let c = self.remote.as_ref()?;
+        let t = Instant::now();
+        let r = self.lookup_remote_inner(c);
+        let mut p = self.prof.borrow_mut();
+        p.remote_us = us(t);
+        match r {
+            Ok(Some((rec, bytes))) => {
+                p.remote = "hit";
+                p.remote_bytes = bytes;
+                Some(rec)
+            }
+            Ok(None) => {
+                p.remote = "miss";
+                None
+            }
+            Err(e) => {
+                p.remote = "error";
+                p.remote_err = format!("{e:#}");
+                if self.verbose {
+                    eprintln!("rfs-exec: shared cache: {e:#}");
+                }
+                None
+            }
+        }
+    }
+
+    fn lookup_remote_inner(&self, c: &RemoteClient) -> Result<Option<(ActionRecord, u64)>> {
+        let root = std::path::absolute(self.store.root())?;
+        let v = c.call(
+            &json!({"op": "lookup", "store": root, "key0": self.key0.to_hex()}),
+            std::time::Duration::from_secs(60),
+        )?;
+        if v["fetched"].as_u64().unwrap_or(0) + v["present"].as_u64().unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        let (hit, _, cand) = self.lookup_full();
+        if let Some(rec) = hit {
+            return Ok(Some((rec, 0)));
+        }
+        let Some((rec, missing)) = cand else { return Ok(None) };
+        let mut blobs = Vec::new();
+        let mut total = 0;
+        for d in &missing {
+            let Some(n) = v["sizes"][d.to_hex()].as_u64() else {
+                return Ok(None);
+            };
+            total += n;
+            blobs.push(json!([d.to_hex(), n]));
+        }
+        // Generous: large images over a slow link.
+        let timeout = std::time::Duration::from_secs(120 + total / (5 << 20));
+        let f = c.call(&json!({"op": "fetch", "store": root, "blobs": blobs}), timeout)?;
+        if missing.iter().any(|d| !self.store.cas.contains(d)) {
+            bail!("fetch left blobs missing");
+        }
+        Ok(Some((rec, f["bytes"].as_u64().unwrap_or(0))))
     }
 
     fn replay(&self, rec: &ActionRecord) -> Result<i32> {
@@ -763,7 +867,8 @@ impl Ctx {
                 stderr: self.store.cas.put_bytes(&stderr)?,
                 host_fingerprint: Digest::of(&serde_json::to_vec(&host)?),
                 provenance: Provenance {
-                    origin: "local".into(),
+                    // D17: only writer hosts push, and their records are "ci".
+                    origin: if self.push { "ci" } else { "local" }.into(),
                     created_unix: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
                     host: nix::unistd::gethostname()
                         .map(|h| h.to_string_lossy().into_owned())
@@ -772,6 +877,12 @@ impl Ctx {
                 },
             };
             self.store.put_record(&rec)?;
+            if self.push {
+                // Queue for the shared cache; `rfs-remote` uploads it.
+                if let Err(e) = self.store.spool(&self.key0) {
+                    eprintln!("rfs-exec: queueing for the shared cache: {e:#}");
+                }
+            }
             self.log("miss", extra);
         }
         Ok(code)
@@ -798,7 +909,10 @@ fn main() {
             exec_plain(&argv);
         }
     };
-    let (hit, mismatch) = ctx.lookup();
+    let (mut hit, mismatch) = ctx.lookup();
+    if hit.is_none() {
+        hit = ctx.lookup_remote();
+    }
     let code = match hit {
         Some(rec) => match ctx.replay(&rec) {
             Ok(code) => {

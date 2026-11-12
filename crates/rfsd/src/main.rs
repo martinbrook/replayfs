@@ -21,7 +21,8 @@ const USAGE: &str = "usage:
               [--log-out]           (also log changes under out/ to changes.jsonl)
               [--no-file-attr-cache] (upper file attrs with TTL 0, as M3)
               [--backing-cache N] (passthrough backings kept open, default 4096)
-  rfsd shell  --mnt <dir> [--out <dir>] [--src /rfs/src] [--cwd rel] -- cmd args...";
+  rfsd shell  --mnt <dir> [--out <dir>] [--src /rfs/src] [--cwd rel]
+              [--rootfs <image dir> [--bind host:inside]...] -- cmd args...";
 
 struct Args(Vec<String>);
 
@@ -126,9 +127,10 @@ fn main() -> Result<()> {
                 revisions: None,
             })?;
             println!(
-                "rfsd import: {} projects ({} skipped, {} unchanged from the listing cache), {} entries ({} converted by .gitattributes, {} with mtime kept), {:.1} s -> {}",
+                "rfsd import: {} projects ({} skipped, {} not in project.list, {} unchanged from the listing cache), {} entries ({} converted by .gitattributes, {} with mtime kept), {:.1} s -> {}",
                 s.projects,
                 s.skipped,
+                s.not_listed,
                 s.cached,
                 s.entries,
                 s.converted,
@@ -282,9 +284,37 @@ fn main() -> Result<()> {
             let _lock = lock_state(&state, "rfsd mount")?;
             std::fs::create_dir_all(&mnt)?;
             let idx = Index::open(&index)?;
-            let gitdirs = (0..idx.n_projects())
-                .map(|p| idx.project(p).unwrap().to_owned())
+            // The index names the importing host's client gitdirs. Where one
+            // is missing (a host with no AOSP client, M6 B2), read through
+            // the checkout's own gitdir in the upper layer instead: `rfsd
+            // checkout` points it at the (blobless) object store, whose
+            // promisor remote fetches blobs on demand. Reads are by OID
+            // either way, so the bytes are the ones the index names.
+            let mut from_checkout = 0usize;
+            let gitdirs: Vec<PathBuf> = (0..idx.n_projects())
+                .map(|p| {
+                    let g = idx.project(p).unwrap().to_owned();
+                    if g.exists() {
+                        return g;
+                    }
+                    let s = g.to_string_lossy();
+                    match s.find("/.repo/projects/") {
+                        Some(i) => {
+                            let c = upper.join(&s[i + 1..]);
+                            if c.join("objects").exists() {
+                                from_checkout += 1;
+                                c
+                            } else {
+                                g
+                            }
+                        }
+                        None => g,
+                    }
+                })
                 .collect();
+            if from_checkout > 0 {
+                eprintln!("rfsd: {from_checkout} projects read through the checkout's gitdirs (no client gitdir)");
+            }
             let owner = (uid != 0).then_some((uid, gid));
             let blobs = Blobs::open(&store, gitdirs, owner)?;
             let fsys = fs::RfsFs::new(
@@ -327,7 +357,17 @@ fn main() -> Result<()> {
             );
         }
         "shell" => {
+            let rootfs = a.opt("--rootfs").map(PathBuf::from);
+            let mut binds = Vec::new();
+            while let Some(b) = a.opt("--bind") {
+                let (h, i) = b
+                    .split_once(':')
+                    .with_context(|| format!("--bind {b}: want host:inside"))?;
+                binds.push((PathBuf::from(h), PathBuf::from(i)));
+            }
             let o = shell::Options {
+                rootfs,
+                binds,
                 mnt: PathBuf::from(a.req("--mnt")?),
                 out: a.opt("--out").map(PathBuf::from),
                 src: PathBuf::from(a.opt("--src").unwrap_or_else(|| "/rfs/src".into())),

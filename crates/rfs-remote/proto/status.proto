@@ -1,0 +1,10 @@
+// Subset of google/rpc/status.proto (Apache-2.0, github.com/googleapis/googleapis):
+// `details` (field 3, google.protobuf.Any) is left out.
+syntax = "proto3";
+
+package google.rpc;
+
+message Status {
+  int32 code = 1;
+  string message = 2;
+}

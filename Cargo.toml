@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rfs-store", "crates/rfs-trace", "crates/rfs-ebpf", "crates/rfs-exec", "crates/rfsd"]
+members = ["crates/rfs-store", "crates/rfs-trace", "crates/rfs-ebpf", "crates/rfs-exec", "crates/rfsd", "crates/rfs-remote"]
 
 [workspace.package]
 version = "0.1.0"

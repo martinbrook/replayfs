@@ -1,0 +1,24 @@
+[package]
+name = "rfs-remote"
+description = "replayfs M6 shared cache: REAPI (Buildbarn) client, push spool and the rfs-remote daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+serde_json.workspace = true
+rfs-store.workspace = true
+prost = "0.14"
+tonic = "0.14"
+tonic-prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "macros", "sync", "time", "io-util"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+
+[build-dependencies]
+protox = "0.10"
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+tempfile.workspace = true

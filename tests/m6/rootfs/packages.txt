@@ -1,0 +1,37 @@
+# Debian 13 packages for the fixed build image (M6 D18). Start: the AOSP
+# host list (source.android.com "Establish a build environment") minus what
+# AOSP 16 ships as prebuilts. Extended with the packages that own every
+# out-of-tree file the V4/X4 records read (tests/m6/rootfs/host-reads.sh).
+bash
+coreutils
+findutils
+grep
+sed
+gawk
+diffutils
+file
+procps
+util-linux
+git
+git-lfs
+python3
+zip
+unzip
+rsync
+curl
+ca-certificates
+fontconfig
+libncurses6
+libxml2-utils
+xsltproc
+zlib1g
+libc6-dev
+# from host-reads.sh on the V4 store (2026-11-11): files actions read
+dash
+locales
+tzdata
+openssl
+libgmp10
+# Deliberately NOT included: gcc-14 / libgcc-*-dev (clang only probes
+# /usr/lib/gcc/x86_64-linux-gnu/*/crtbegin.o; AOSP passes its own GCC
+# toolchain, so they must stay absent), cuda/rocm (absent probes).
