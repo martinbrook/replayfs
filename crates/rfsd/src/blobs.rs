@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use rfs_store::cas::Cas;
 use rfs_store::hashindex;
@@ -46,6 +47,24 @@ impl CatFile {
 
     /// Ask for `oid`; returns the size, with the content ready to read.
     pub(crate) fn request(&mut self, oid: &[u8; 20]) -> io::Result<u64> {
+        // On a blobless store "missing" can be a failed promisor fetch (a
+        // DNS blip killed the first B2 Soong run with EIO): ask again after
+        // 1 s and 4 s before giving up. Same OID, so a retry can't change
+        // what is read, only whether it arrives.
+        let mut wait = Duration::from_secs(1);
+        for _ in 0..2 {
+            match self.request_once(oid) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::thread::sleep(wait);
+                    wait *= 4;
+                }
+                r => return r,
+            }
+        }
+        self.request_once(oid)
+    }
+
+    fn request_once(&mut self, oid: &[u8; 20]) -> io::Result<u64> {
         writeln!(self.stdin, "{}", hex(oid))?;
         self.stdin.flush()?;
         let mut line = String::new();

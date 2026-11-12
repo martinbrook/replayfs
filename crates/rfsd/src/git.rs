@@ -297,6 +297,10 @@ fn store_config(objects: &Path, gd: &Path) -> Result<()> {
     remotes.dedup();
     if !remotes.is_empty() {
         git_cfg(gd, &["core.repositoryformatversion", "1"])?;
+        // Each on-demand blob fetch otherwise runs `maintenance run` and
+        // `gc --auto` (B2: ~2,500 of each in 35 min, 54 repacks).
+        git_cfg(gd, &["gc.auto", "0"])?;
+        git_cfg(gd, &["maintenance.auto", "false"])?;
     }
     for r in remotes {
         git_cfg(gd, &[&format!("remote.{r}.promisor"), "true"])?;
